@@ -123,17 +123,18 @@ class RacyArtifactService implements BaseArtifactService {
   maxInFlight = 0;
   #inFlight = 0;
 
+  // ADK 2.6+ makes sessionId optional (user-scoped); 2.5 always passes it.
   async saveArtifact(request: {
     appName: string;
     userId: string;
-    sessionId: string;
+    sessionId?: string;
     filename: string;
     artifact: unknown;
     customMetadata?: Record<string, unknown>;
   }): Promise<number> {
     this.#inFlight += 1;
     this.maxInFlight = Math.max(this.maxInFlight, this.#inFlight);
-    const path = `${request.sessionId}/${request.filename}`;
+    const path = `${request.sessionId ?? ""}/${request.filename}`;
     const next = (this.versions.get(path)?.length ?? 0) as number;
     await new Promise((resolve) => setTimeout(resolve, 5));
     const list = this.versions.get(path) ?? [];
@@ -143,37 +144,45 @@ class RacyArtifactService implements BaseArtifactService {
     return next;
   }
   async loadArtifact(request: {
-    sessionId: string;
+    sessionId?: string;
     filename: string;
     version?: number;
   }) {
-    const list = this.versions.get(`${request.sessionId}/${request.filename}`);
+    const list = this.versions.get(
+      `${request.sessionId ?? ""}/${request.filename}`,
+    );
     if (!list) return undefined;
     return list[request.version ?? list.length - 1]?.part as never;
   }
-  async listArtifactKeys(request: { sessionId: string }) {
+  async listArtifactKeys(request: { sessionId?: string }) {
+    const sessionId = request.sessionId ?? "";
     return [...this.versions.keys()]
-      .filter((path) => path.startsWith(`${request.sessionId}/`))
-      .map((path) => path.slice(request.sessionId.length + 1))
+      .filter((path) => path.startsWith(`${sessionId}/`))
+      .map((path) => path.slice(sessionId.length + 1))
       .sort();
   }
-  async deleteArtifact(request: { sessionId: string; filename: string }) {
-    this.versions.delete(`${request.sessionId}/${request.filename}`);
+  async deleteArtifact(request: { sessionId?: string; filename: string }) {
+    this.versions.delete(`${request.sessionId ?? ""}/${request.filename}`);
   }
-  async listVersions(request: { sessionId: string; filename: string }) {
-    const list = this.versions.get(`${request.sessionId}/${request.filename}`);
+  async listVersions(request: { sessionId?: string; filename: string }) {
+    const list = this.versions.get(
+      `${request.sessionId ?? ""}/${request.filename}`,
+    );
     return list ? list.map((_, index) => index) : [];
   }
-  async listArtifactVersions(request: { sessionId: string; filename: string }) {
+  async listArtifactVersions(request: {
+    sessionId?: string;
+    filename: string;
+  }) {
     const list =
-      this.versions.get(`${request.sessionId}/${request.filename}`) ?? [];
+      this.versions.get(`${request.sessionId ?? ""}/${request.filename}`) ?? [];
     return list.map((item, index) => ({
       version: index,
       customMetadata: item?.metadata,
     }));
   }
   async getArtifactVersion(request: {
-    sessionId: string;
+    sessionId?: string;
     filename: string;
     version?: number;
   }) {
