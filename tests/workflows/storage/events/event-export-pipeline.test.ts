@@ -973,7 +973,7 @@ describe("createArtifactOverflowHandler", () => {
     const service = new InMemoryArtifactService();
     const original = service.saveArtifact.bind(service);
     service.saveArtifact = async (request) => {
-      sessions.add(request.sessionId);
+      sessions.add(request.sessionId ?? "");
       files.add(request.filename);
       return await original(request);
     };
