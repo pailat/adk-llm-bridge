@@ -5,6 +5,9 @@
  * and `import.meta.dir` reads `import.meta.dirname`.
  * Defines the few `Bun` globals the suites use when Bun is absent: `sleep`,
  * `sleepSync`, `file`, `spawn`, `spawnSync` and `resolveSync`.
+ * A process starts from a checked list, the program then its arguments, and
+ * never through a shell; a command that is not a non-empty list of strings is
+ * refused with a `TypeError` before anything starts.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -66,9 +69,43 @@ function exitCodeOf(code, signal) {
   return 128 + (osConstants.signals[signal] ?? 0);
 }
 
+/**
+ * Checks a command list and returns the program and its arguments. Throws a
+ * `TypeError` naming the position and type, never the value.
+ */
+function launchOf(command, api) {
+  if (!Array.isArray(command)) {
+    throw new TypeError(
+      `${api}: command must be an array, got ${typeOfValue(command)}`,
+    );
+  }
+  if (command.length === 0) {
+    throw new TypeError(`${api}: command must not be empty`);
+  }
+  command.forEach((part, index) => {
+    if (typeof part !== "string") {
+      throw new TypeError(
+        `${api}: command[${index}] must be a string, got ${typeOfValue(part)}`,
+      );
+    }
+  });
+  if (command[0] === "") {
+    throw new TypeError(`${api}: command[0] must not be empty`);
+  }
+  return { file: command[0], args: command.slice(1) };
+}
+
+/** The type name used in refusals: `null` and `array` read as such. */
+function typeOfValue(value) {
+  if (value === null) return "null";
+  return Array.isArray(value) ? "array" : typeof value;
+}
+
 /** `Bun.spawn(command, options)` over `node:child_process`. */
 function bunSpawn(command, options = {}) {
-  const child = spawn(command[0], command.slice(1), {
+  const { file, args } = launchOf(command, "Bun.spawn");
+  const child = spawn(file, args, {
+    shell: false,
     cwd: options.cwd,
     env: options.env,
     stdio: [
@@ -108,7 +145,9 @@ function bunSpawn(command, options = {}) {
 
 /** `Bun.spawnSync(command, options)` over `node:child_process`. */
 function bunSpawnSync(command, options = {}) {
-  const result = spawnSync(command[0], command.slice(1), {
+  const { file, args } = launchOf(command, "Bun.spawnSync");
+  const result = spawnSync(file, args, {
+    shell: false,
     cwd: options.cwd,
     env: options.env,
     timeout: options.timeout,
