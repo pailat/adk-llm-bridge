@@ -9,7 +9,7 @@ The full list of changes is in the [CHANGELOG](../CHANGELOG.md#070---2026-11-13)
 | Requirement | 0.5.3 | 0.7.0 |
 |---|---|---|
 | Node.js | `>=18` | **`>=22`** (`openai` 7 requires it) |
-| `@google/adk` | `>=0.5.0 <2` | **`>=2.5.0 <3`** (built and tested with 2.7.0) |
+| `@google/adk` | `>=0.5.0 <2` | **`>=2.5.0 <3`** (built and tested with 2.5.0) |
 | `@google/genai` | not declared (comes with ADK) | **required peer** `>=2.29.1 <3` (3.x is not supported yet) |
 | `@opentelemetry/api` | not used | **required peer** `>=1.9.1 <2` |
 | `zod` | not declared | optional peer **`^4`** (ADK 2.5 requires zod 4) |

@@ -135,7 +135,10 @@ if (mikroOrmSqliteResolves()) {
         const second = await makeCheckpoint("exec-1", "loser");
         const firstRevision = await workflowCheckpointRevision(first);
         // The loser read no session, so it calls createSession, which throws.
-        await loser.put({ checkpoint: second, expectedRevision: firstRevision });
+        await loser.put({
+          checkpoint: second,
+          expectedRevision: firstRevision,
+        });
 
         const errors = (lateService as LateReaderService).createSessionErrors;
         expect(errors).toHaveLength(1);
@@ -169,7 +172,9 @@ if (mikroOrmSqliteResolves()) {
       });
       expect(stored?.checkpoint).toEqual(checkpoint);
       expect(stored?.revision).toBe(put.revision);
-      expect(stored?.revision).toBe(await workflowCheckpointRevision(checkpoint));
+      expect(stored?.revision).toBe(
+        await workflowCheckpointRevision(checkpoint),
+      );
     });
 
     test("the checkpoint and lease state keys survive appendEvent", async () => {

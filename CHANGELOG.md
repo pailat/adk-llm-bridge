@@ -11,6 +11,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Build and test with `@google/adk` 2.7.0. The peer range is unchanged (`>=2.5.0 <3`). Release notes: [2.6.0](https://github.com/google/adk-js/releases/tag/adk-v2.6.0) (2026-12-10) and [2.7.0](https://github.com/google/adk-js/releases/tag/adk-v2.7.0) (2026-12-18).
 - ADK 2.7.0 moves `@opentelemetry/api` to peers and adds `@opentelemetry/api-logs` (`>=0.200.0 <1.0.0`) as a required peer (ADK #1676). Install it next to `@opentelemetry/api`; the README install line and peers list name it.
 - Session changes in ADK that affect the bridge: 2.6.0 reserves the `__adk_internal_*` session state namespace (#1445), `listSessions` returns state (#1353) and artifact requests take an optional `sessionId` (#1539); 2.7.0 throws `AlreadyExistsError` on a duplicate `createSession` and fixes `appendEvent` (#1608), and adds `SqliteSessionService` (#1653).
+- Tests: the ADK-session workflow checkpoint store is covered on the in-memory and the SQLite `DatabaseSessionService` when `createSession` throws `AlreadyExistsError` because another writer created the session first, and when it reads a session written by an earlier store.
 
 ## [0.7.7] - 2026-12-06
 
