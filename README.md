@@ -39,7 +39,7 @@ fx) with [Google ADK for TypeScript](https://github.com/google/adk-js).
 ## Install
 
 ```bash
-npm install adk-llm-bridge @google/adk @google/genai@^2.29.1 @opentelemetry/api
+npm install adk-llm-bridge @google/adk @google/genai@^2.29.1 @opentelemetry/api @opentelemetry/api-logs
 ```
 
 Requirements:
@@ -51,8 +51,11 @@ Requirements:
   ADK's class identity checks.
 - Required peers: `@google/adk` `>=2.5.0 <3`, `@google/genai` `>=2.29.1 <3`
   (3.x is not supported yet, so pin it if you add it yourself) and
-  `@opentelemetry/api` `>=1.9.1 <2`. 0.7.0 is built and tested with
-  `@google/adk` 2.5.0; earlier ADK versions are not supported.
+  `@opentelemetry/api` `>=1.9.1 <2`. Since ADK 2.7.0 (release notes, #1676),
+  `@opentelemetry/api-logs` `>=0.200.0 <1.0.0` is a required peer of ADK
+  itself, so install it too. The bridge is built and tested with
+  `@google/adk` 2.7.0 and still supports `>=2.5.0 <3`; earlier ADK versions
+  are not supported.
 
 Optional peers, only for the features that use them:
 
