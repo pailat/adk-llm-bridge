@@ -62,6 +62,7 @@ const result = spawnSync(
   process.execPath,
   ["--test", "--test-concurrency=1", "--test-reporter=spec", ...files],
   {
+    shell: false,
     stdio: "inherit",
     env: {
       ...process.env,
