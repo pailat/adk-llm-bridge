@@ -79,20 +79,23 @@ function launchOf(command, api) {
       `${api}: command must be an array, got ${typeOfValue(command)}`,
     );
   }
-  if (command.length === 0) {
+  // One dense copy, so a hole reads as `undefined` (refused below) and what is
+  // checked is what is started.
+  const parts = Array.from(command);
+  if (parts.length === 0) {
     throw new TypeError(`${api}: command must not be empty`);
   }
-  command.forEach((part, index) => {
-    if (typeof part !== "string") {
+  for (let index = 0; index < parts.length; index += 1) {
+    if (typeof parts[index] !== "string") {
       throw new TypeError(
-        `${api}: command[${index}] must be a string, got ${typeOfValue(part)}`,
+        `${api}: command[${index}] must be a string, got ${typeOfValue(parts[index])}`,
       );
     }
-  });
-  if (command[0] === "") {
+  }
+  if (parts[0] === "") {
     throw new TypeError(`${api}: command[0] must not be empty`);
   }
-  return { file: command[0], args: command.slice(1) };
+  return { file: parts[0], args: parts.slice(1) };
 }
 
 /** The type name used in refusals: `null` and `array` read as such. */
