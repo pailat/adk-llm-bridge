@@ -466,6 +466,8 @@ export class JsonlWorkflowEventExporter extends BaseWorkflowEventExporter {
     const token = randomBytes(8).toString("hex");
     const body = JSON.stringify({ pid: process.pid, token });
     const deadline = Date.now() + TAKEOVER_WAIT_MS;
+    // The last refused rename of a stale lock, for the final error.
+    let lastRefusal: unknown;
     // The token counts as held while this process claims a takeover, so that
     // another exporter of this process never judges the claim abandoned.
     HELD_LOCK_TOKENS.add(token);
@@ -491,35 +493,57 @@ export class JsonlWorkflowEventExporter extends BaseWorkflowEventExporter {
           await delay(TAKEOVER_POLL_MS);
           continue;
         }
+        // Whether the lock `holder` is gone from disk. A token is never
+        // reused, so once gone it never comes back.
+        let staleLockGone = false;
         try {
           const current = await readLockHolder(lockPath);
-          const taken =
+          const stillStale =
             current !== undefined &&
             current.token === holder.token &&
-            current.pid === holder.pid &&
-            !holderIsAlive(current)
-              ? // The stale lock is swapped for this one in a single rename,
-                // never removed first: a missing lock is free for any
-                // exporter to create, so one that tried the directory in
-                // between would take it from the holder of the claim.
-                await replaceExclusive(lockPath, body)
-              : await createExclusive(lockPath, body);
+            current.pid === holder.pid;
+          staleLockGone = !stillStale;
+          let taken: boolean;
+          if (stillStale && !holderIsAlive(current)) {
+            // The stale lock is swapped for this one in a single rename,
+            // never removed first: a missing lock is free for any exporter
+            // to create, so one that tried the directory in between would
+            // take it from the holder of the claim.
+            const replaced = await replaceExclusive(lockPath, body, deadline);
+            if (!replaced.replaced) lastRefusal = replaced.refusal;
+            taken = replaced.replaced;
+          } else {
+            taken = await createExclusive(lockPath, body);
+          }
           if (taken) {
+            staleLockGone = true;
             this.#holdLock(token);
             return;
           }
         } finally {
-          // The lock these claims were for is replaced, so no other process can
-          // act on them any more; removing them only tidies the directory.
-          for (const claim of claims.reverse()) {
+          // Once the stale lock is gone, every process that holds a claim for
+          // it finds another lock and leaves it, so the whole chain only
+          // litters the directory. While the stale lock is still there, only
+          // the claim this call created is given up: the claims of dead
+          // claimers before it must stay, or a process could create one of
+          // them afresh and hold a claim for the same lock as the process
+          // that walks past it.
+          const done = staleLockGone ? claims.reverse() : claims.slice(-1);
+          for (const claim of done) {
             await unlink(claim).catch(() => undefined);
           }
         }
       }
+      // A rename that kept being refused is named, so that a lock that can
+      // never be replaced (a read-only file, say) is told from contention.
+      const code = errorCode(lastRefusal);
       throw new WorkflowStorageError(
         "WORKFLOW_STORAGE_UNAVAILABLE",
-        "The event directory lock could not be taken",
-        { details: { provider: "jsonl" } },
+        `The event directory lock could not be taken${code ? ` (${code})` : ""}`,
+        {
+          ...(lastRefusal === undefined ? {} : { cause: lastRefusal }),
+          details: { provider: "jsonl", ...(code ? { code } : {}) },
+        },
       );
     } finally {
       if (this.#lockToken !== token) HELD_LOCK_TOKENS.delete(token);
@@ -1187,23 +1211,30 @@ async function createExclusiveComplete(
  * @remarks
  * Windows refuses the rename while another process has `path` open, as every
  * exporter waiting for the lock does briefly when it reads it. There the
- * rename is tried again a few times, still under the caller's claim, and
- * `false` is returned when it keeps being refused; the caller tries again.
- * Elsewhere a refused rename is a real failure (a file that cannot be
- * replaced) and is thrown at once with its cause.
+ * rename is tried again a few times, still under the caller's claim, but
+ * never past `deadline`; when it keeps being refused the last refusal is
+ * returned and the caller tries again. Elsewhere a refused rename is a real
+ * failure (a file that cannot be replaced) and is thrown at once.
  */
-async function replaceExclusive(path: string, body: string): Promise<boolean> {
+async function replaceExclusive(
+  path: string,
+  body: string,
+  deadline: number,
+): Promise<{ replaced: true } | { replaced: false; refusal?: unknown }> {
   const staging = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-  if (!(await createExclusive(staging, body))) return false;
+  if (!(await createExclusive(staging, body))) return { replaced: false };
   try {
     for (let attempt = 1; ; attempt += 1) {
       try {
         await rename(staging, path);
-        return true;
+        return { replaced: true };
       } catch (error) {
         if (!renameRefusedForOpenFile(error)) throw error;
-        if (attempt >= REPLACE_ATTEMPTS) return false;
-        await delay(TAKEOVER_POLL_MS * attempt);
+        const wait = TAKEOVER_POLL_MS * attempt;
+        if (attempt >= REPLACE_ATTEMPTS || Date.now() + wait >= deadline) {
+          return { replaced: false, refusal: error };
+        }
+        await delay(wait);
       }
     }
   } finally {

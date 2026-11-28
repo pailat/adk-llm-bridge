@@ -406,7 +406,7 @@ describe("JsonlWorkflowEventExporter across processes", () => {
 
   // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
   test.skipIf(!isBun)(
-    "the exporter that holds the takeover claim gets the lock, even when another tries the directory just after the stale lock is replaced",
+    "the exporter that holds the takeover claim gets the lock, even when another exporter of the same process tries the directory just after the stale lock is replaced",
     async () => {
       const deadPid = await crashedPid();
       const directory = await tempDirectory();
@@ -430,6 +430,77 @@ describe("JsonlWorkflowEventExporter across processes", () => {
         name.endsWith(".tmp"),
       );
       expect(staging).toEqual([]);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  test.skipIf(!isBun)(
+    "the exporter that holds the takeover claim gets the lock, even when another process tries the directory just after the stale lock is replaced",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const first = spawnScript(takeoverChild, "gapwait", directory, "exec-g");
+      expect(await first.nextLine()).toBe("paused");
+      // The lock now names the first child, which has not started holding it.
+      const other = spawnScript(takeoverChild, "try", directory, "exec-g2");
+      expect(await other.nextLine()).toBe(
+        "refused WORKFLOW_STORAGE_UNAVAILABLE",
+      );
+      first.proc.stdin.write("go\n");
+      first.proc.stdin.end();
+      expect([await first.nextLine(), await first.nextLine()]).toEqual([
+        "first holding",
+        "lock first",
+      ]);
+      expect(await first.proc.exited).toBe(0);
+      expect(await other.proc.exited).toBe(0);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  test.skipIf(!isBun)(
+    "on Windows, a lock rename refused while another process has the lock open is tried again under the claim",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const child = spawnScript(takeoverChild, "winretry", directory, "exec-w");
+      expect(await child.nextLine()).toBe("holding 3");
+      expect(await child.proc.exited).toBe(0);
+      const lock = JSON.parse(
+        await readFile(join(directory, ".writer.lock"), "utf8"),
+      ) as { pid?: unknown };
+      expect(lock.pid).toBe(child.proc.pid);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  test.skipIf(!isBun)(
+    "on Windows, a stale lock that is never replaced keeps the claim chain, ends at the wait and names the file system error",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const before = (await readdir(directory)).sort();
+      const child = spawnScript(takeoverChild, "winrefused", directory, "x");
+      const [state, code, , lastRename, ...message] = (
+        (await child.nextLine()) ?? ""
+      ).split(" ");
+      expect([state, code]).toEqual([
+        "refused",
+        "WORKFLOW_STORAGE_UNAVAILABLE",
+      ]);
+      expect(message.join(" ")).toContain("(EPERM)");
+      // No rename is tried once the 5 second takeover wait has ended.
+      expect(Number(lastRename)).toBeLessThan(5_100);
+      // The stale lock is still there, so the claim the dead claimer left
+      // for it stays: removing it would let two processes hold a claim.
+      expect((await readdir(directory)).sort()).toEqual(before);
+      expect(await child.proc.exited).toBe(0);
     },
     60_000,
   );

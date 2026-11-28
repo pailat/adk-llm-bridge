@@ -213,10 +213,14 @@ with the file-system store fix; this section does not repeat it.
   deletes it, that call rejects with the file system error and can be
   repeated. When a lock takeover renames its lock over the stale one while
   another exporter is reading the lock, the rename is refused; the claimer
-  tries it again for about 300 ms under its claim, then gives the claim up and
-  starts over until the 5 second wait for the lock ends. Many exporters
-  starting together on a stale lock can therefore all fail with
-  `WORKFLOW_STORAGE_UNAVAILABLE`; starting them again succeeds. Releasing the
+  tries it again for about 300 ms under its claim, then gives its own claim up
+  (claims that dead claimers left for the stale lock stay while it does) and
+  starts over until the 5 second wait for the lock ends; no rename is tried
+  after that. Many exporters starting together on a stale lock can therefore
+  all fail with `WORKFLOW_STORAGE_UNAVAILABLE`; starting them again succeeds.
+  The error names the code of the last refused rename (for example
+  `(EPERM)`, also in `details.code` and as its `cause`), so a lock that can
+  never be replaced, such as a read-only file, shows up as such. Releasing the
   writer lock ignores a failed delete, as on POSIX.
 
 ### Known limits of the JSONL exporter lock
