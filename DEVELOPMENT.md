@@ -275,7 +275,9 @@ publishing and provenance, and creates the GitHub release from `CHANGELOG.md`.
    It moves the Unreleased entries and every `changes/unreleased/*.md`
    fragment (merged by section, fragments in file name order) under
    `## [X.Y.Z] - date`, adds the `[X.Y.Z]:` link and deletes the fragments.
-   Review the result and edit it by hand if needed.
+   A prerelease (`release X.Y.Z-rc.N`) copies the notes instead, keeping the
+   Unreleased entries and the fragments, so the final `release X.Y.Z` lists
+   them again. Review the result and edit it by hand if needed.
 4. Run `bun run ci`.
 5. On Linux, run the suite 20 times in a row (about 4 minutes a run):
    ```bash

@@ -85,7 +85,8 @@ written exactly as they will appear in `CHANGELOG.md`:
 ```
 
 The sections are `Breaking`, `Added`, `Changed`, `Deprecated`, `Removed`,
-`Fixed`, `Security`, `Docs`, `Documentation` and `Known limitations`. Put the
+`Fixed`, `Security`, `Docs` and `Known limitations` (`Documentation`, the
+name 0.7.1 used, is filed under `Docs`). Put the
 file directly in `changes/unreleased/`: a release reads no subdirectory, and
 the check refuses one. At release time
 `bun scripts/changelog.ts release X.Y.Z` merges every fragment into the new

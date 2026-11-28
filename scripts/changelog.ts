@@ -14,7 +14,8 @@
  *   (the CHANGELOG's Unreleased entries, then the fragments by file name).
  * - `bun scripts/changelog.ts release X.Y.Z [--date YYYY-MM-DD]`: move those
  *   notes under `## [X.Y.Z] - date`, add the version's link and delete the
- *   fragments. The date defaults to today.
+ *   fragments. The date defaults to today. A prerelease (`X.Y.Z-rc.1`)
+ *   copies the notes and keeps the fragments, for the final release.
  * - `bun scripts/changelog.ts check --base <ref> [--skip <reason>]`: exit 1
  *   when the changes since `<ref>` touch `src/` but add no fragment (editing
  *   or renaming one does not count), unless
@@ -44,10 +45,16 @@ export const SECTIONS = [
   "Fixed",
   "Security",
   "Docs",
-  // 0.7.1 named its docs section this way; both stay valid, as headings.
-  "Documentation",
   "Known limitations",
 ] as const;
+
+/**
+ * Headings that file their entries under another section: 0.7.1 named its
+ * docs section `Documentation`, so both are valid and a release merges them.
+ */
+const ALIASES: Record<string, (typeof SECTIONS)[number]> = {
+  Documentation: "Docs",
+};
 
 /** Paths whose changes are user visible and so need a fragment. */
 const USER_VISIBLE = ["src/"];
@@ -75,12 +82,14 @@ function parseSections(name: string, text: string): Map<string, string> {
   let lines: string[] = [];
   const close = () => {
     if (current === undefined) return;
-    const body = lines.join("\n").replace(/^\n+|\s+$/g, "");
+    const body = lines.join("\n").replace(/^(?:[ \t]*\n)+|\s+$/g, "");
     if (body === "") throw new Error(`${name}: section "${current}" is empty`);
     sections.set(current, body);
   };
-  for (const line of text.split("\n")) {
-    const heading = /^### (.+?)\s*$/.exec(line)?.[1];
+  for (const line of lf(text).split("\n")) {
+    const written = /^### (.+?)\s*$/.exec(line)?.[1];
+    const heading =
+      written === undefined ? undefined : (ALIASES[written] ?? written);
     if (heading === undefined && line.startsWith("#")) {
       // A `##` line would close the release in CHANGELOG.md, a `####` one
       // would file its entries under the previous section: only `### ` heads.
@@ -92,7 +101,7 @@ function parseSections(name: string, text: string): Map<string, string> {
       close();
       if (!(SECTIONS as readonly string[]).includes(heading)) {
         throw new Error(
-          `${name}: unknown section "${heading}" (use one of ${SECTIONS.join(", ")})`,
+          `${name}: unknown section "${heading}" (use one of ${[...SECTIONS, ...Object.keys(ALIASES)].join(", ")})`,
         );
       }
       if (sections.has(heading)) {
@@ -110,6 +119,16 @@ function parseSections(name: string, text: string): Map<string, string> {
   }
   close();
   return sections;
+}
+
+/** `text` with CRLF line endings (a Windows checkout's) turned into LF. */
+function lf(text: string): string {
+  return text.replace(/\r\n/g, "\n");
+}
+
+/** Orders by UTF-16 code unit, the same on every machine, unlike `localeCompare`. */
+function byCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /** Whether `path` (relative to the root) names a fragment a release reads. */
@@ -136,7 +155,7 @@ export function readFragments(root: string): Fragment[] {
   return entries
     .map((entry) => entry.name)
     .filter((file) => file.endsWith(".md"))
-    .sort()
+    .sort(byCodeUnit)
     .map((file) =>
       parseFragment(
         `${FRAGMENT_DIR}/${file}`,
@@ -163,12 +182,13 @@ export function unreleasedNotes(
   changelog: string,
   fragments: Fragment[],
 ): string {
-  const { start, end } = unreleasedBounds(changelog);
+  const text = lf(changelog);
+  const { start, end } = unreleasedBounds(text);
   const inline = parseSections(
     "CHANGELOG.md Unreleased",
-    changelog.slice(start, end),
+    text.slice(start, end),
   );
-  const ordered = [...fragments].sort((a, b) => a.name.localeCompare(b.name));
+  const ordered = [...fragments].sort((a, b) => byCodeUnit(a.name, b.name));
   const parts: string[] = [];
   for (const section of SECTIONS) {
     const entries = [inline, ...ordered.map((f) => f.sections)]
@@ -181,9 +201,16 @@ export function unreleasedNotes(
   return parts.join("\n");
 }
 
+/** Whether `version` is a prerelease (`X.Y.Z-rc.1`), which npm tags `next`. */
+function isPrerelease(version: string): boolean {
+  return version.includes("-");
+}
+
 /**
- * `changelog` with the unreleased notes moved under `## [version] - date`
- * (Unreleased left empty) and the version's link added above the others.
+ * `changelog` with the unreleased notes copied under `## [version] - date`
+ * and the version's link added above the others. A final release moves them
+ * (Unreleased left empty); a prerelease leaves them unreleased, so the final
+ * version's section lists them too.
  */
 export function releaseChangelog(
   changelog: string,
@@ -191,20 +218,26 @@ export function releaseChangelog(
   version: string,
   date: string,
 ): string {
-  if (changelog.includes(`\n## [${version}]`)) {
+  const text = lf(changelog);
+  if (text.includes(`\n## [${version}]`)) {
     throw new Error(`${version} is already in the CHANGELOG`);
   }
-  const notes = unreleasedNotes(changelog, fragments);
+  const notes = unreleasedNotes(text, fragments);
   if (notes === "") throw new Error("nothing to release");
-  const { start, end } = unreleasedBounds(changelog);
-  const released = `${changelog.slice(0, start)}\n## [${version}] - ${date}\n\n${notes}\n${changelog.slice(end)}`;
+  const { start, end } = unreleasedBounds(text);
+  const kept = isPrerelease(version) ? text.slice(start, end).trim() : "";
+  const unreleased = kept === "" ? "" : `\n${kept}\n`;
+  const released = `${text.slice(0, start)}${unreleased}\n## [${version}] - ${date}\n\n${notes}\n${text.slice(end)}`;
   const link = `[${version}]: ${RELEASE_URL}${version}\n`;
   const firstLink = /^\[\d+\.\d+\.\d+[^\]]*\]: /m.exec(released);
   if (firstLink === null) return `${released.replace(/\n*$/, "\n\n")}${link}`;
   return `${released.slice(0, firstLink.index)}${link}${released.slice(firstLink.index)}`;
 }
 
-/** Releases `version` in the repository at `root`: writes `CHANGELOG.md`, deletes the fragments. */
+/**
+ * Releases `version` in the repository at `root`: writes `CHANGELOG.md` and,
+ * for a final release, deletes the fragments (a prerelease keeps them).
+ */
 export function releaseInPlace(
   root: string,
   version: string,
@@ -216,7 +249,25 @@ export function releaseInPlace(
     path,
     releaseChangelog(readFileSync(path, "utf8"), fragments, version, date),
   );
+  if (isPrerelease(version)) return;
   for (const fragment of fragments) rmSync(join(root, fragment.name));
+}
+
+/**
+ * The release date from `args`: `--date YYYY-MM-DD`, or `now`'s local date
+ * when the flag is absent. A flag without a value or in another format throws.
+ */
+export function releaseDate(args: string[], now = new Date()): string {
+  const index = args.indexOf("--date");
+  if (index === -1) {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+  const value = args[index + 1];
+  if (value === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error(`--date must be YYYY-MM-DD, got "${value ?? ""}"`);
+  }
+  return value;
 }
 
 /**
@@ -285,8 +336,7 @@ function main(args: string[]): number {
       );
       return 2;
     }
-    const date =
-      option(args, "--date") ?? new Date().toLocaleDateString("en-CA");
+    const date = releaseDate(args);
     releaseInPlace(root, version, date);
     console.log(`CHANGELOG.md: released ${version} (${date})`);
     return 0;
@@ -301,16 +351,22 @@ function main(args: string[]): number {
     }
     readFragments(root);
     const diff = (...flags: string[]) =>
-      execFileSync("git", ["diff", "--name-only", ...flags, `${base}...HEAD`], {
+      execFileSync("git", ["diff", ...flags, `${base}...HEAD`], {
         cwd: root,
         encoding: "utf8",
       })
         .split("\n")
         .filter(Boolean);
     // Without renames a move lists its source too, so leaving src/ counts.
-    // With them a moved fragment is a rename, not an addition.
-    const result = checkFragments(diff("--no-renames"), {
-      added: diff("--find-renames", "--diff-filter=A"),
+    // With them a moved fragment is a rename, not an addition; but git also
+    // pairs a deleted fragment with a new, similar one, so only an unchanged
+    // move (R100) is a rename here: one with new text is a fragment added.
+    const added = diff("--name-status", "--find-renames", "--diff-filter=AR")
+      .map((line) => line.split("\t"))
+      .filter(([status]) => status !== "R100")
+      .map((fields) => fields[fields.length - 1] ?? "");
+    const result = checkFragments(diff("--name-only", "--no-renames"), {
+      added,
       skip: option(args, "--skip") ?? process.env.CHANGELOG_SKIP,
     });
     (result.ok ? console.log : console.error)(`changelog: ${result.reason}`);

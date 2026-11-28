@@ -16,6 +16,7 @@ import {
   parseFragment,
   readFragments,
   releaseChangelog,
+  releaseDate,
   releaseInPlace,
   unreleasedNotes,
 } from "../../scripts/changelog.js";
@@ -101,7 +102,7 @@ describe("parseFragment", () => {
     expect(fragment.sections.get("Added")).toContain("  # comment");
   });
 
-  test("accepts both docs headings past releases used", () => {
+  test("files both docs headings past releases used under Docs", () => {
     expect([
       ...parseFragment("docs.md", "### Docs\n\n- x\n").sections.keys(),
     ]).toEqual(["Docs"]);
@@ -110,7 +111,24 @@ describe("parseFragment", () => {
         "documentation.md",
         "### Documentation\n\n- y\n",
       ).sections.keys(),
-    ]).toEqual(["Documentation"]);
+    ]).toEqual(["Docs"]);
+    expect(() =>
+      parseFragment("both.md", "### Docs\n\n- x\n\n### Documentation\n\n- y\n"),
+    ).toThrow(/both\.md: section "Docs" appears twice/);
+  });
+
+  test("drops leading blank lines made of spaces", () => {
+    expect(
+      parseFragment("blank.md", "### Added\n  \n\t\n- x\n").sections.get(
+        "Added",
+      ),
+    ).toBe("- x");
+  });
+
+  test("reads a fragment with CRLF line endings", () => {
+    expect(
+      parseFragment("crlf.md", "### Added\r\n\r\n- x\r\n  y\r\n").sections,
+    ).toEqual(new Map([["Added", "- x\n  y"]]));
   });
 });
 
@@ -125,12 +143,33 @@ describe("unreleasedNotes", () => {
     );
   });
 
-  test("reads a Documentation section merged under Unreleased", () => {
+  test("merges Documentation and Docs entries under one Docs heading", () => {
     expect(
       unreleasedNotes(changelog("### Documentation\n\n- The Acme page.\n\n"), [
         parseFragment("a.md", "### Fixed\n\n- A fix.\n"),
+        parseFragment("b.md", "### Docs\n\n- The Acme guide.\n"),
       ]),
-    ).toBe("### Fixed\n\n- A fix.\n\n### Documentation\n\n- The Acme page.\n");
+    ).toBe(
+      "### Fixed\n\n- A fix.\n\n### Docs\n\n- The Acme page.\n- The Acme guide.\n",
+    );
+  });
+
+  test("orders fragments by file name code unit, as readFragments does", () => {
+    expect(
+      unreleasedNotes(changelog(""), [
+        parseFragment("a-fix.md", "### Fixed\n\n- From a.\n"),
+        parseFragment("B-fix.md", "### Fixed\n\n- From B.\n"),
+      ]),
+    ).toBe("### Fixed\n\n- From B.\n- From a.\n");
+  });
+
+  test("reads a CHANGELOG with CRLF line endings", () => {
+    expect(
+      unreleasedNotes(
+        changelog("### Fixed\n\n- Inline fix.\n\n").replace(/\n/g, "\r\n"),
+        [],
+      ),
+    ).toBe("### Fixed\n\n- Inline fix.\n");
   });
 
   test("is empty when nothing is unreleased", () => {
@@ -183,6 +222,56 @@ describe("releaseChangelog", () => {
         "2026-02-02",
       ),
     ).toThrow(/0\.1\.0 is already in the CHANGELOG/);
+  });
+});
+
+describe("a prerelease", () => {
+  test("keeps the notes unreleased, so the final release gets them too", () => {
+    const repo = join(scratch, "pre-repo");
+    mkdirSync(join(repo, FRAGMENT_DIR), { recursive: true });
+    writeFileSync(
+      join(repo, "CHANGELOG.md"),
+      changelog("### Added\n\n- An inline Acme entry.\n\n"),
+    );
+    writeFileSync(
+      join(repo, FRAGMENT_DIR, "acme.md"),
+      "### Fixed\n\n- An Acme fix.\n",
+    );
+    const notes =
+      "### Added\n\n- An inline Acme entry.\n\n### Fixed\n\n- An Acme fix.\n";
+    releaseInPlace(repo, "0.2.0-rc.1", "2026-02-01");
+    const pre = readFileSync(join(repo, "CHANGELOG.md"), "utf8");
+    expect(pre).toContain(
+      `## [Unreleased]\n\n### Added\n\n- An inline Acme entry.\n\n## [0.2.0-rc.1] - 2026-02-01\n\n${notes}\n## [0.1.0]`,
+    );
+    expect(existsSync(join(repo, FRAGMENT_DIR, "acme.md"))).toBe(true);
+    releaseInPlace(repo, "0.2.0", "2026-02-02");
+    const final = readFileSync(join(repo, "CHANGELOG.md"), "utf8");
+    expect(final).toContain(
+      `## [Unreleased]\n\n## [0.2.0] - 2026-02-02\n\n${notes}\n## [0.2.0-rc.1]`,
+    );
+    expect(final).toContain(
+      "[0.2.0]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.2.0\n[0.2.0-rc.1]: ",
+    );
+    expect(readFragments(repo)).toEqual([]);
+  });
+});
+
+describe("releaseDate", () => {
+  test("takes a YYYY-MM-DD --date and defaults to the local date", () => {
+    expect(releaseDate(["0.2.0", "--date", "2026-02-02"])).toBe("2026-02-02");
+    expect(releaseDate(["0.2.0"], new Date(2026, 0, 5, 23, 30))).toBe(
+      "2026-01-05",
+    );
+  });
+
+  test("refuses a --date in another format or without a value", () => {
+    expect(() => releaseDate(["0.2.0", "--date", "28/11/2026"])).toThrow(
+      /--date must be YYYY-MM-DD/,
+    );
+    expect(() => releaseDate(["0.2.0", "--date"])).toThrow(
+      /--date must be YYYY-MM-DD/,
+    );
   });
 });
 
@@ -377,6 +466,17 @@ describe("the check command", () => {
       );
     });
     expect(check().exitCode).toBe(1);
+  });
+
+  test("exits 0 when the branch swaps a pending fragment for a similar one", () => {
+    branch("swapped-fragment", () => {
+      write("src/acme.ts", "export const acme = 10;\n");
+      rmSync(join(repo, FRAGMENT_DIR, "old.md"));
+      write(`${FRAGMENT_DIR}/new.md`, "### Added\n\n- A new Acme entry.\n");
+    });
+    const run = check();
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
   });
 
   test("exits 1 when the branch only renames another pending fragment", () => {
