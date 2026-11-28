@@ -208,10 +208,16 @@ with the file-system store fix; this section does not repeat it.
   between that check and the open is not caught.
 - **No FIFOs.** The checks for a FIFO at the path apply only to POSIX.
 - **Open files.** Windows cannot delete or rename a file another process has
-  open. The JSONL exporter keeps no file open between calls, so this only
-  matters when something else holds a file at the moment `prune` deletes it:
-  that call rejects with the file system error and can be repeated. Releasing
-  the writer lock ignores a failed delete, as on POSIX.
+  open. The JSONL exporter keeps no file open between calls, so this matters
+  in two places. When something else holds a file at the moment `prune`
+  deletes it, that call rejects with the file system error and can be
+  repeated. When a lock takeover renames its lock over the stale one while
+  another exporter is reading the lock, the rename is refused; the claimer
+  tries it again for about 300 ms under its claim, then gives the claim up and
+  starts over until the 5 second wait for the lock ends. Many exporters
+  starting together on a stale lock can therefore all fail with
+  `WORKFLOW_STORAGE_UNAVAILABLE`; starting them again succeeds. Releasing the
+  writer lock ignores a failed delete, as on POSIX.
 
 ### Known limits of the JSONL exporter lock
 
@@ -228,7 +234,19 @@ with the file-system store fix; this section does not repeat it.
   Replacing a file only if it still holds a given token is not possible with
   the file system calls Node offers, and the writer notices the loss at its
   next heartbeat or write and stops. On Windows the rename fails while another
-  process has the lock open; the claimer then tries again.
+  process has the lock open; the claimer then tries again. On other systems a
+  refused rename (a lock that cannot be replaced) fails the takeover at once
+  with the file system error.
+- **A paused writer can release a lock that was taken over.** Closing reads
+  the lock and deletes it if it still holds the writer's token. A writer
+  paused for more than 60 seconds can have its lock replaced by a takeover
+  between that read and the delete, and then deletes the new holder's lock;
+  a third exporter can take the directory while the new holder still writes,
+  until that holder's next heartbeat (at most 10 seconds) stops it.
+- **A lock without a body counts as abandoned after 5 seconds.** A writer that
+  stalls for longer between creating the lock and writing its pid into it
+  can have the lock replaced by a takeover, and both write until its first
+  heartbeat stops it.
 
 ## Checkpoint size
 

@@ -483,9 +483,9 @@ export class JsonlWorkflowEventExporter extends BaseWorkflowEventExporter {
         }
         if (holderIsAlive(holder)) throw writerBusy(holder.pid);
         // The holder is gone. Only the process that holds the claim for this
-        // lock may remove it: without the claim, a process that judged the
-        // old lock stale could remove the lock another process has just
-        // created, and both would write.
+        // lock may replace it: without the claim, a process that judged the
+        // old lock stale could replace the lock another process has just
+        // taken, and both would write.
         const claims = await this.#claimTakeover(holder, body);
         if (claims === undefined) {
           await delay(TAKEOVER_POLL_MS);
@@ -509,7 +509,7 @@ export class JsonlWorkflowEventExporter extends BaseWorkflowEventExporter {
             return;
           }
         } finally {
-          // The lock these claims were for is gone, so no other process can
+          // The lock these claims were for is replaced, so no other process can
           // act on them any more; removing them only tidies the directory.
           for (const claim of claims.reverse()) {
             await unlink(claim).catch(() => undefined);
@@ -527,7 +527,7 @@ export class JsonlWorkflowEventExporter extends BaseWorkflowEventExporter {
   }
 
   /**
-   * Claims the right to remove the stale lock `holder`.
+   * Claims the right to replace the stale lock `holder`.
    *
    * @remarks
    * A claim is a file named after the token of what it replaces and created
@@ -697,6 +697,8 @@ const TAKEOVER_PREFIX = ".writer.lock.takeover-";
 const MAX_TAKEOVER_HOPS = 4096;
 const TAKEOVER_WAIT_MS = 5_000;
 const TAKEOVER_POLL_MS = 20;
+// Tries of a rename Windows refuses for an open file, about 300 ms in all.
+const REPLACE_ATTEMPTS = 6;
 const TAKEOVER_STALE_MS = 5_000;
 const LOCK_REFRESH_MS = 10_000;
 const STALE_LOCK_MS = 60_000;
@@ -1180,22 +1182,40 @@ async function createExclusiveComplete(
 
 /**
  * Replaces the file at `path` with one that holds `body`, in one rename, so
- * that `path` exists at every moment. `false` when the rename is refused
- * because another process has the file open (Windows); the caller tries
- * again.
+ * that `path` exists at every moment.
+ *
+ * @remarks
+ * Windows refuses the rename while another process has `path` open, as every
+ * exporter waiting for the lock does briefly when it reads it. There the
+ * rename is tried again a few times, still under the caller's claim, and
+ * `false` is returned when it keeps being refused; the caller tries again.
+ * Elsewhere a refused rename is a real failure (a file that cannot be
+ * replaced) and is thrown at once with its cause.
  */
 async function replaceExclusive(path: string, body: string): Promise<boolean> {
   const staging = `${path}.${randomBytes(8).toString("hex")}.tmp`;
   if (!(await createExclusive(staging, body))) return false;
   try {
-    await rename(staging, path);
-    return true;
-  } catch (error) {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await rename(staging, path);
+        return true;
+      } catch (error) {
+        if (!renameRefusedForOpenFile(error)) throw error;
+        if (attempt >= REPLACE_ATTEMPTS) return false;
+        await delay(TAKEOVER_POLL_MS * attempt);
+      }
+    }
+  } finally {
     await unlink(staging).catch(() => undefined);
-    const code = errorCode(error);
-    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") return false;
-    throw error;
   }
+}
+
+/** Whether a rename failed only because another process has the file open. */
+function renameRefusedForOpenFile(error: unknown): boolean {
+  if (process.platform !== "win32") return false;
+  const code = errorCode(error);
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 }
 
 function writerBusy(pid: number | undefined): WorkflowStorageError {

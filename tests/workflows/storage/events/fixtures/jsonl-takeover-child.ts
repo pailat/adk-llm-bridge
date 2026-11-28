@@ -3,7 +3,7 @@
  * takeover of the directory lock until the parent lets it go on, so that the
  * parent can order two takeovers exactly.
  *
- * Usage: `bun jsonl-takeover-child.ts <holder|claim|lock|same|gap> <directory> <executionId>`.
+ * Usage: `bun jsonl-takeover-child.ts <holder|claim|lock|same|gap|eperm> <directory> <executionId>`.
  *
  * - `holder`: stops right after it first opens the lock file to read it.
  * - `claim`: stops right after it opens a takeover claim file to read it.
@@ -16,7 +16,11 @@
  * - `gap`: two exporters in this process. The first takes over the stale
  *   lock; right after its takeover removes or replaces that lock, and before
  *   it goes on, the second tries the directory to the end. Prints
- *   `first <result>` and `second <result>`.
+ *   `first <result>` and `second <result>`, then `lock first` when the lock
+ *   on disk is the one the first exporter renamed into place, or
+ *   `lock other`.
+ * - `eperm`: every rename onto the lock fails with EPERM, as for a lock file
+ *   that cannot be replaced. Prints `refused <code> <elapsedMs> <message>`.
  *
  * At the stop it prints `paused` and waits for a line on stdin. Then it prints
  * `holding` and keeps the exporter open until stdin closes, or prints
@@ -25,16 +29,16 @@
  */
 import { mock } from "bun:test";
 import { constants } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
 const [stopAt, directory, executionId] = process.argv.slice(2);
 if (
-  !["holder", "claim", "lock", "same", "gap"].includes(stopAt ?? "") ||
+  !["holder", "claim", "lock", "same", "gap", "eperm"].includes(stopAt ?? "") ||
   !directory ||
   !executionId
 ) {
   console.error(
-    "usage: <holder|claim|lock|same|gap> <directory> <executionId>",
+    "usage: <holder|claim|lock|same|gap|eperm> <directory> <executionId>",
   );
   process.exit(2);
 }
@@ -75,6 +79,8 @@ let armed = true;
 let claimed = false;
 // Set in `gap` mode: runs once, when a takeover removed or replaced the lock.
 let afterLockChange: (() => Promise<unknown>) | undefined;
+// The body of the last file renamed onto the lock.
+let renamedLock: string | undefined;
 
 async function lockChanged(path: string): Promise<void> {
   if (!claimed || basename(path) !== ".writer.lock") return;
@@ -94,6 +100,14 @@ mock.module("node:fs/promises", () => ({
     await lockChanged(String(path));
   },
   rename: async (from: string, to: string) => {
+    if (basename(String(to)) === ".writer.lock") {
+      if (stopAt === "eperm") {
+        throw Object.assign(new Error("operation not permitted"), {
+          code: "EPERM",
+        });
+      }
+      renamedLock = await real.readFile(from, "utf8");
+    }
     await real.rename(from, to);
     await lockChanged(String(to));
   },
@@ -108,7 +122,7 @@ mock.module("node:fs/promises", () => ({
         : stopAt === "claim"
           ? name.startsWith(".writer.lock.takeover-") && !name.endsWith(".tmp")
           : claimed && name === ".writer.lock";
-    if (armed && readOnly && stop && stopAt !== "gap") {
+    if (armed && readOnly && stop && stopAt !== "gap" && stopAt !== "eperm") {
       armed = false;
       await pause();
     }
@@ -173,6 +187,24 @@ if (stopAt === "gap") {
   const first = await attempt(new JsonlWorkflowEventExporter({ directory }));
   console.log(`first ${first}`);
   console.log(`second ${second === undefined ? "not started" : await second}`);
+  const onDisk = await real.readFile(join(directory, ".writer.lock"), "utf8");
+  const mine =
+    renamedLock !== undefined &&
+    onDisk === renamedLock &&
+    (JSON.parse(onDisk) as { pid?: unknown }).pid === process.pid;
+  console.log(`lock ${mine ? "first" : "other"}`);
+  process.exit(0);
+}
+
+if (stopAt === "eperm") {
+  const started = Date.now();
+  try {
+    await append(new JsonlWorkflowEventExporter({ directory }));
+    console.log("holding");
+  } catch (error) {
+    const { code, message } = error as { code?: string; message?: string };
+    console.log(`refused ${code} ${Date.now() - started} ${message}`);
+  }
   process.exit(0);
 }
 

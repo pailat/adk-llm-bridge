@@ -406,16 +406,57 @@ describe("JsonlWorkflowEventExporter across processes", () => {
 
   // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
   test.skipIf(!isBun)(
-    "the exporter that holds the takeover claim gets the lock, even when another tries the directory just after the stale lock goes",
+    "the exporter that holds the takeover claim gets the lock, even when another tries the directory just after the stale lock is replaced",
     async () => {
       const deadPid = await crashedPid();
       const directory = await tempDirectory();
       await seedCrashedTakeover(directory, deadPid, "dead-writer");
       const both = spawnScript(takeoverChild, "gap", directory, "exec-gap");
-      expect([await both.nextLine(), await both.nextLine()]).toEqual([
+      expect([
+        await both.nextLine(),
+        await both.nextLine(),
+        await both.nextLine(),
+      ]).toEqual([
         "first holding",
         "second refused WORKFLOW_STORAGE_UNAVAILABLE",
+        "lock first",
       ]);
+      expect(await both.proc.exited).toBe(0);
+      const lock = JSON.parse(
+        await readFile(join(directory, ".writer.lock"), "utf8"),
+      ) as { pid?: unknown };
+      expect(lock.pid).toBe(both.proc.pid);
+      const staging = (await readdir(directory)).filter((name) =>
+        name.endsWith(".tmp"),
+      );
+      expect(staging).toEqual([]);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  // Skipped on Windows, where a refused rename means an open file and is retried.
+  test.skipIf(!isBun || process.platform === "win32")(
+    "a stale lock that cannot be replaced fails the takeover at once with the file system error",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const child = spawnScript(takeoverChild, "eperm", directory, "exec-x");
+      const [state, code, elapsed, ...message] = (
+        (await child.nextLine()) ?? ""
+      ).split(" ");
+      expect([state, code]).toEqual([
+        "refused",
+        "WORKFLOW_STORAGE_UNAVAILABLE",
+      ]);
+      expect(message.join(" ")).toContain("(EPERM)");
+      // Well under the 5 second takeover wait.
+      expect(Number(elapsed)).toBeLessThan(2_000);
+      const staging = (await readdir(directory)).filter((name) =>
+        name.endsWith(".tmp"),
+      );
+      expect(staging).toEqual([]);
     },
     60_000,
   );
