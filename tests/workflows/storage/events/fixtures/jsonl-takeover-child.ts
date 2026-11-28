@@ -5,7 +5,7 @@
  *
  * Usage: `bun jsonl-takeover-child.ts <mode> <directory> <executionId>`.
  *
- * - `holder`: stops right after it first opens the lock file to read it.
+ * - `holder`: stops right after it first reads the lock file and closes it.
  * - `claim`: stops right after it opens a takeover claim file to read it.
  * - `lock`: stops right after it opens the lock file to read it, once it has
  *   created a claim.
@@ -203,11 +203,21 @@ mock.module("node:fs/promises", () => ({
         : stopAt === "claim"
           ? name.startsWith(".writer.lock.takeover-") && !name.endsWith(".tmp")
           : claimed && name === ".writer.lock";
-    if (
+    if (armed && readOnly && stop && stopAt === "holder") {
+      // The stop comes once the read has closed the lock: a process with an
+      // outdated view of the lock holds no handle on it, and on Windows an
+      // open handle would refuse the rename of the writer that takes over.
+      armed = false;
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        await pause();
+      };
+    } else if (
       armed &&
       readOnly &&
       stop &&
-      ["holder", "claim", "lock", "same"].includes(stopAt ?? "")
+      ["claim", "lock", "same"].includes(stopAt ?? "")
     ) {
       armed = false;
       await pause();
