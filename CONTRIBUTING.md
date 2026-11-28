@@ -86,7 +86,10 @@ written exactly as they will appear in `CHANGELOG.md`:
 
 The sections are `Breaking`, `Added`, `Changed`, `Deprecated`, `Removed`,
 `Fixed`, `Security`, `Docs` and `Known limitations` (`Documentation`, the
-name 0.7.1 used, is filed under `Docs`). Put the
+name 0.7.1 used, is filed under `Docs`). Write relative links from the
+repository root, as `CHANGELOG.md` will hold them (`[guide](docs/acme.md)`,
+not `../../docs/acme.md`): `bun run check:links` checks a fragment's links
+that way. Put the
 file directly in `changes/unreleased/`: a release reads no subdirectory, and
 the check refuses one. At release time
 `bun scripts/changelog.ts release X.Y.Z` merges every fragment into the new
@@ -95,9 +98,14 @@ version's section (see the
 `bun scripts/changelog.ts preview` prints the notes the next release gets.
 
 The Changelog workflow fails a pull request that changes `src/` (moving a file
-out of it included) without adding a fragment of its own: editing or renaming
-another pull request's fragment does not count. When the change is not user visible (an internal refactor, a
-comment fix), label the pull request `skip-changelog` instead.
+out of it included) without adding a fragment of its own: editing another
+pull request's fragment, or renaming it without changing its text, does not
+count (git cannot tell a renamed and reworded fragment from a deleted one and
+a new one, so that counts as added: write your own instead). When the change
+is not user visible (an internal refactor, a comment fix), label the pull
+request `skip-changelog` instead. The workflow also fails a pull request that
+adds to or rewrites the Unreleased section of `CHANGELOG.md`, label or not,
+and one whose Unreleased section or fragments do not parse.
 
 ### Title format
 

@@ -16,6 +16,17 @@ const SKIP = new Set(["node_modules", "dist", ".git", ".claude"]);
  * links do not work there and absolute URLs are required.
  */
 const ABSOLUTE_LINKS_ONLY = new Set([".github/PULL_REQUEST_TEMPLATE.md"]);
+/**
+ * Changelog fragments, whose text a release copies into `CHANGELOG.md` at
+ * the root: their links are checked as if written there.
+ */
+const FRAGMENT_DIR = "changes/unreleased";
+
+/** The file whose folder (and anchors) a link in `file` resolves against. */
+function linkBase(file: string): string {
+  const path = relative(ROOT, file);
+  return dirname(path) === FRAGMENT_DIR ? join(ROOT, "CHANGELOG.md") : file;
+}
 
 function* markdownFiles(dir: string): Generator<string> {
   for (const name of readdirSync(dir)) {
@@ -76,7 +87,8 @@ for (const file of markdownFiles(ROOT)) {
         continue;
       }
       const [pathPart, anchor] = target.split("#");
-      const resolved = pathPart ? resolve(dirname(file), pathPart) : file;
+      const base = linkBase(file);
+      const resolved = pathPart ? resolve(dirname(base), pathPart) : base;
       let problem = "";
       if (!existsSync(resolved)) problem = "file not found";
       else if (anchor && resolved.endsWith(".md")) {

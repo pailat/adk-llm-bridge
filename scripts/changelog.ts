@@ -18,9 +18,13 @@
  *   copies the notes and keeps the fragments, for the final release.
  * - `bun scripts/changelog.ts check --base <ref> [--skip <reason>]`: exit 1
  *   when the changes since `<ref>` touch `src/` but add no fragment (editing
- *   or renaming one does not count), unless
- *   an opt-out reason is given (also read from `$CHANGELOG_SKIP`). Every
- *   fragment must parse.
+ *   one, or renaming it unchanged, does not count), unless an opt-out reason
+ *   is given (also read from `$CHANGELOG_SKIP`). It also exits 1, opt-out or
+ *   not, when they add to or rewrite `CHANGELOG.md`'s Unreleased section.
+ *   Every fragment and the Unreleased section must parse.
+ *
+ * A fragment's relative links are written from the repository root, where
+ * `CHANGELOG.md` will hold them; `scripts/check-links.ts` checks them so.
  */
 import { execFileSync } from "node:child_process";
 import {
@@ -264,8 +268,19 @@ export function releaseDate(args: string[], now = new Date()): string {
     return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   }
   const value = args[index + 1];
-  if (value === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value ?? "");
+  if (value === undefined || parts === null) {
     throw new Error(`--date must be YYYY-MM-DD, got "${value ?? ""}"`);
+  }
+  const [year, month, day] = parts.slice(1).map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  // A day past the month's end rolls over (Feb 30 is Mar 2), so compare back.
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    throw new Error(`--date ${value} is not a calendar date`);
   }
   return value;
 }
@@ -291,12 +306,21 @@ export interface CheckResult {
  * `changed` holds every path the change touches, both sides of a move
  * included; `added` the paths it creates, a rename not among them, so editing
  * or moving another pull request's fragment does not count. `skip` is an
- * explicit opt-out reason. Paths are relative to the root.
+ * explicit opt-out reason. `unreleasedEdited` says the change adds to or
+ * rewrites `CHANGELOG.md`'s Unreleased section, which fails even with an
+ * opt-out: that edit is what makes parallel pull requests conflict. Paths are
+ * relative to the root.
  */
 export function checkFragments(
   changed: string[],
-  options: { added: string[]; skip?: string },
+  options: { added: string[]; skip?: string; unreleasedEdited?: boolean },
 ): CheckResult {
+  if (options.unreleasedEdited) {
+    return {
+      ok: false,
+      reason: `CHANGELOG.md: the change edits the Unreleased section; move the entries to ${FRAGMENT_DIR}/<slug>.md (see CONTRIBUTING.md)`,
+    };
+  }
   const source = changed.filter((path) =>
     USER_VISIBLE.some((prefix) => path.startsWith(prefix)),
   );
@@ -313,6 +337,38 @@ export function checkFragments(
     ok: false,
     reason: `${source.length} source file(s) changed (${source[0]}...) without a fragment: add ${FRAGMENT_DIR}/<slug>.md (see CONTRIBUTING.md), or label the pull request skip-changelog when nothing user visible changed`,
   };
+}
+
+/**
+ * The paths a change creates, from `git diff -z --name-status --find-renames`
+ * split on NUL: a status, then one path (`A`) or the old and new paths (`R`).
+ * A moved fragment is a rename, not an addition. git also pairs a deleted
+ * fragment with a new, similar one, so only an unchanged move (`R100`) of a
+ * fragment is a rename here: a fragment whose text changed counts as added,
+ * as does a file moved in from outside {@link FRAGMENT_DIR}.
+ */
+export function addedPaths(fields: string[]): string[] {
+  const added: string[] = [];
+  for (let i = 0; i < fields.length; ) {
+    const status = fields[i] ?? "";
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const from = fields[i + 1] ?? "";
+      const to = fields[i + 2] ?? "";
+      if (status !== "R100" || !isFragmentPath(from)) added.push(to);
+      i += 3;
+    } else {
+      added.push(fields[i + 1] ?? "");
+      i += 2;
+    }
+  }
+  return added;
+}
+
+/** The Unreleased section's body in `changelog`, trimmed. */
+function unreleasedBody(changelog: string): string {
+  const text = lf(changelog);
+  const { start, end } = unreleasedBounds(text);
+  return text.slice(start, end).trim();
 }
 
 function option(args: string[], name: string): string | undefined {
@@ -349,25 +405,45 @@ function main(args: string[]): number {
       );
       return 2;
     }
-    readFragments(root);
-    const diff = (...flags: string[]) =>
-      execFileSync("git", ["diff", ...flags, `${base}...HEAD`], {
+    const fragments = readFragments(root);
+    const git = (...gitArgs: string[]) =>
+      execFileSync("git", gitArgs, {
         cwd: root,
         encoding: "utf8",
-      })
-        .split("\n")
-        .filter(Boolean);
-    // Without renames a move lists its source too, so leaving src/ counts.
-    // With them a moved fragment is a rename, not an addition; but git also
-    // pairs a deleted fragment with a new, similar one, so only an unchanged
-    // move (R100) is a rename here: one with new text is a fragment added.
-    const added = diff("--name-status", "--find-renames", "--diff-filter=AR")
-      .map((line) => line.split("\t"))
-      .filter(([status]) => status !== "R100")
-      .map((fields) => fields[fields.length - 1] ?? "");
-    const result = checkFragments(diff("--name-only", "--no-renames"), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    // `-z` prints every path raw and NUL-terminated: without it git quotes a
+    // path holding non-ASCII bytes, a tab or a quote ("src/caf\303\251.ts").
+    const diff = (...flags: string[]) =>
+      git("diff", "-z", ...flags, `${base}...HEAD`)
+        .split("\0")
+        .slice(0, -1);
+    const added = addedPaths(
+      diff("--name-status", "--find-renames", "--diff-filter=AR"),
+    );
+    const changed = diff("--name-only", "--no-renames");
+    let unreleasedEdited = false;
+    if (existsSync(join(root, "CHANGELOG.md"))) {
+      const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+      // Parses the Unreleased section too: a bad edit there fails here.
+      unreleasedNotes(changelog, fragments);
+      if (changed.includes("CHANGELOG.md")) {
+        const mergeBase = git("merge-base", base, "HEAD").trim();
+        let before = "";
+        try {
+          before = unreleasedBody(git("show", `${mergeBase}:CHANGELOG.md`));
+        } catch {
+          // No CHANGELOG.md at the merge base: nothing was unreleased.
+        }
+        const after = unreleasedBody(changelog);
+        // A release empties the section and a prerelease keeps it as it was.
+        unreleasedEdited = after !== "" && after !== before;
+      }
+    }
+    const result = checkFragments(changed, {
       added,
       skip: option(args, "--skip") ?? process.env.CHANGELOG_SKIP,
+      unreleasedEdited,
     });
     (result.ok ? console.log : console.error)(`changelog: ${result.reason}`);
     return result.ok ? 0 : 1;

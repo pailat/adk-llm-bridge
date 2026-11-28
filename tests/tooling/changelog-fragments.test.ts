@@ -265,6 +265,20 @@ describe("releaseDate", () => {
     );
   });
 
+  test("refuses a --date that names no calendar day", () => {
+    for (const date of [
+      "2026-13-01",
+      "2026-02-30",
+      "2026-11-31",
+      "2026-00-10",
+    ]) {
+      expect(() => releaseDate(["0.2.0", "--date", date])).toThrow(
+        `--date ${date} is not a calendar date`,
+      );
+    }
+    expect(releaseDate(["0.2.0", "--date", "2028-02-29"])).toBe("2028-02-29");
+  });
+
   test("refuses a --date in another format or without a value", () => {
     expect(() => releaseDate(["0.2.0", "--date", "28/11/2026"])).toThrow(
       /--date must be YYYY-MM-DD/,
@@ -422,6 +436,8 @@ describe("the check command", () => {
   );
   write("src/acme.ts", "export const acme = 1;\n");
   write(`${FRAGMENT_DIR}/old.md`, "### Added\n\n- An old Acme entry.\n");
+  write("CHANGELOG.md", changelog(""));
+  write("docs/notes/retries.md", "### Fixed\n\n- Acme retries a 429.\n");
   git("init", "--quiet", "--initial-branch=main");
   git("add", "--all");
   git("commit", "--quiet", "-m", "initial");
@@ -507,6 +523,69 @@ describe("the check command", () => {
     expect(run.stderr.toString()).toContain("src/acme.ts");
   });
 
+  test("reads paths git would quote, such as non-ASCII ones", () => {
+    branch("non-ascii-fragment", () => {
+      write("src/acme.ts", "export const acme = 11;\n");
+      write(`${FRAGMENT_DIR}/añadir-retries.md`, "### Added\n\n- Retries.\n");
+    });
+    expect(check().exitCode).toBe(0);
+    branch("non-ascii-source", () => write("src/café.ts", "export {};\n"));
+    const run = check();
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.toString()).toContain("src/café.ts");
+  });
+
+  test("exits 0 when an unchanged file moves into the fragments as one", () => {
+    branch("moved-in-fragment", () => {
+      write("src/acme.ts", "export const acme = 12;\n");
+      git("mv", "docs/notes/retries.md", `${FRAGMENT_DIR}/retries.md`);
+    });
+    const run = check();
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
+  });
+
+  test("exits 1 when the branch adds to the CHANGELOG's Unreleased section", () => {
+    branch("unreleased-edit", () => {
+      write("src/acme.ts", "export const acme = 13;\n");
+      write(`${FRAGMENT_DIR}/acme.md`, "### Fixed\n\n- An Acme fix.\n");
+      write("CHANGELOG.md", changelog("### Fixed\n\n- Inline Acme fix.\n\n"));
+    });
+    const run = check({ CHANGELOG_SKIP: "internal refactor" });
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.toString()).toContain("Unreleased");
+  });
+
+  test("exits 0 when the branch releases, emptying Unreleased", () => {
+    branch("release", () => {
+      write(`${FRAGMENT_DIR}/acme.md`, "### Fixed\n\n- An Acme fix.\n");
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          "scripts/changelog.ts",
+          "release",
+          "0.2.0",
+          "--date",
+          "2026-02-02",
+        ],
+        { cwd: repo, env },
+      );
+      if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+    });
+    const run = check();
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
+  });
+
+  test("exits 1 when the CHANGELOG's Unreleased section does not parse", () => {
+    branch("bad-unreleased", () =>
+      write("CHANGELOG.md", changelog("Loose text.\n\n")),
+    );
+    const run = check({ CHANGELOG_SKIP: "internal refactor" });
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.toString()).toContain("text before the first section");
+  });
+
   test("exits 1 when a fragment does not parse", () => {
     branch("bad-fragment", () => {
       write("src/acme.ts", "export const acme = 6;\n");
@@ -515,6 +594,42 @@ describe("the check command", () => {
     const run = check();
     expect(run.exitCode).toBe(1);
     expect(run.stderr.toString()).toContain('unknown section "Improved"');
+  });
+});
+
+describe("check-links on a fragment", () => {
+  // A fragment's links land in CHANGELOG.md at the root, so they are written,
+  // and checked, relative to the root.
+  const repo = join(scratch, "links-repo");
+  mkdirSync(join(repo, "scripts"), { recursive: true });
+  mkdirSync(join(repo, FRAGMENT_DIR), { recursive: true });
+  mkdirSync(join(repo, "docs"), { recursive: true });
+  writeFileSync(
+    join(repo, "scripts/check-links.ts"),
+    readFileSync(join(ROOT, "scripts/check-links.ts")),
+  );
+  writeFileSync(join(repo, "docs/acme.md"), "# Acme\n\n## Retries\n");
+  writeFileSync(join(repo, "CHANGELOG.md"), changelog(""));
+  const run = (link: string) => {
+    writeFileSync(
+      join(repo, FRAGMENT_DIR, "acme.md"),
+      `### Docs\n\n- See the [guide](${link}).\n`,
+    );
+    return Bun.spawnSync([process.execPath, "scripts/check-links.ts"], {
+      cwd: repo,
+    });
+  };
+
+  test("resolves a link from the root, as CHANGELOG.md will", () => {
+    expect(run("docs/acme.md#retries").exitCode).toBe(0);
+    expect(run("./docs/acme.md").exitCode).toBe(0);
+    expect(run("#010---2026-01-01").exitCode).toBe(0);
+  });
+
+  test("refuses a link written relative to the fragment's folder", () => {
+    const result = run("../../docs/acme.md");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toContain("file not found");
   });
 });
 
