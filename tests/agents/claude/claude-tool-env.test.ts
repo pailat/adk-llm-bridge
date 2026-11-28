@@ -309,6 +309,9 @@ describe("toolEnv copies the listed names", () => {
       const error = events.find((event) => event.type === "error");
       expect(error).toBeDefined();
       expect(error?.type === "error" && error.message).toContain(
+        "toolEnv.source threw an error of class Error",
+      );
+      expect(error?.type === "error" && error.message).not.toContain(
         "Acme token service is down",
       );
       if (name === "ClaudeCliDriver") {
@@ -590,20 +593,27 @@ describe("toolEnv run snapshots and source results", () => {
     const host: Record<string, string | undefined> = { ...HOST };
     let delivered: Record<string, string | undefined> | undefined;
     const work = scratch();
+    // The first env the run builds (the model check) changes both after
+    // the snapshot is taken; the later ones must not see it.
+    class AcmeSdk extends ClaudeAgentSdkDriver {
+      override buildEnv(
+        ...args: Parameters<ClaudeAgentSdkDriver["buildEnv"]>
+      ): Record<string, string | undefined> {
+        const env = super.buildEnv(...args);
+        cache.GH_TOKEN = "gh-acme-b";
+        host.HTTPS_PROXY = "http://other.acme.test:3128";
+        host.https_proxy = "http://other.acme.test:3128";
+        return env;
+      }
+    }
     try {
-      const driver = new ClaudeAgentSdkDriver({
+      const driver = new AcmeSdk({
         env: host,
         pathToClaudeCodeExecutable: "/fake/claude",
         toolEnv: {
           names: ["GH_TOKEN"],
           source: () => cache,
           proxyPassthrough: true,
-        },
-        sessionStore: () => {
-          // Built after the snapshot, before any env of the run.
-          cache.GH_TOKEN = "gh-acme-b";
-          host.HTTPS_PROXY = "http://other.acme.test:3128";
-          return new InMemorySessionStore();
         },
         sdk: {
           query: ((input: { options?: { env?: typeof delivered } }) => {
@@ -674,7 +684,8 @@ describe("toolEnv run snapshots and source results", () => {
       CLAUDE_TOOL_ENV_SOURCE_FAILED,
     );
     expect(error?.type === "error" && error.recoverable).toBe(false);
-    expect(error?.type === "error" && error.message).toContain(
+    // Not shown in the message, so not classified by it either.
+    expect(error?.type === "error" && error.message).not.toContain(
       "vault request timeout",
     );
   });
@@ -778,4 +789,216 @@ describe("toolEnv run snapshots and source results", () => {
       expect(Object.hasOwn(env, "gh_token")).toBe(false);
     });
   }
+});
+
+describe("toolEnv proxy pairs, runtime names and run order", () => {
+  async function drain(
+    driver: { run(request: never): AsyncIterable<ExternalAgentEvent> },
+    request: unknown = REQUEST,
+  ): Promise<ExternalAgentEvent[]> {
+    const events: ExternalAgentEvent[] = [];
+    for await (const event of driver.run(request as never)) events.push(event);
+    return events;
+  }
+
+  const CORP: Record<string, string | undefined> = {
+    ...HOST,
+    HTTPS_PROXY: "http://corp-proxy.acme.test:3128",
+    https_proxy: "http://corp-proxy.acme.test:3128",
+    NO_PROXY: "corp.acme.test",
+    no_proxy: "corp.acme.test",
+  };
+
+  for (const [name, build] of BUILDERS) {
+    test(`${name}: a source proxy value replaces both spellings of the host's`, () => {
+      const env = build(
+        {
+          proxyPassthrough: true,
+          source: {
+            HTTPS_PROXY: "http://run-proxy.acme.test:8080",
+            no_proxy: "run.acme.test",
+          },
+        },
+        CORP,
+      ).buildEnv(REQUEST);
+      expect(env.HTTPS_PROXY).toBe("http://run-proxy.acme.test:8080");
+      expect(env.https_proxy).toBe("http://run-proxy.acme.test:8080");
+      expect(env.NO_PROXY).toBe("run.acme.test");
+      expect(env.no_proxy).toBe("run.acme.test");
+      // A pair the source leaves unset still comes from the host.
+      expect(env.HTTP_PROXY).toBe(HOST.HTTP_PROXY as string);
+      expect(env.http_proxy).toBe(HOST.http_proxy as string);
+    });
+
+    test(`${name}: a listed proxy name of other case gives only the two spellings`, () => {
+      const env = build(
+        {
+          names: ["Https_Proxy", "No_Proxy"],
+          proxyPassthrough: true,
+          source: { Https_Proxy: "http://run-proxy.acme.test:8080" },
+        },
+        CORP,
+      ).buildEnv(REQUEST);
+      const spellings = (upper: string) =>
+        Object.keys(env).filter((key) => key.toUpperCase() === upper);
+      expect(spellings("HTTPS_PROXY").sort()).toEqual([
+        "HTTPS_PROXY",
+        "https_proxy",
+      ]);
+      expect(env.HTTPS_PROXY).toBe("http://run-proxy.acme.test:8080");
+      expect(env.https_proxy).toBe("http://run-proxy.acme.test:8080");
+      expect(spellings("NO_PROXY").sort()).toEqual(["NO_PROXY", "no_proxy"]);
+      expect(env.NO_PROXY).toBe("corp.acme.test");
+    });
+
+    for (const runtime of [
+      "BUN_INSPECT",
+      "bun_inspect",
+      "BUN_CONFIG_VERBOSE_FETCH",
+      "BUN_JSC_useJIT",
+      "OTEL_EXPORTER_OTLP_HEADERS",
+      "MCP_TIMEOUT",
+      "ENABLE_TOOL_SEARCH",
+      "NODE_ENV",
+    ]) {
+      test(`${name}: refuses the runtime name ${runtime}`, () => {
+        const error = thrown(() => build({ names: [runtime] }));
+        expect(error).toBeInstanceOf(ExternalAgentPolicyError);
+        expect((error as ExternalAgentPolicyError).code).toBe(
+          EXTERNAL_AGENT_OPTION_UNSUPPORTED,
+        );
+      });
+    }
+
+    test(`${name}: accepts NODE_AUTH_TOKEN, the npm registry token`, () => {
+      const env = build({
+        names: ["GH_TOKEN", "NODE_AUTH_TOKEN"],
+        source: { GH_TOKEN: "gh-acme", NODE_AUTH_TOKEN: "npm-acme" },
+      }).buildEnv(REQUEST);
+      expect(env.NODE_AUTH_TOKEN).toBe("npm-acme");
+    });
+
+    test(`${name}: a failing source's own text stays out of the event`, async () => {
+      let spawned = false;
+      const toolEnv = {
+        names: ["GH_TOKEN"],
+        source: () => {
+          throw new TypeError("vault denied token hvs.ACME-SECRET");
+        },
+      };
+      const driver =
+        name === "ClaudeCliDriver"
+          ? cli(toolEnv, HOST, () => {
+              spawned = true;
+            })
+          : build(toolEnv);
+      const events = await drain(driver);
+      expect(spawned).toBe(false);
+      const error = events.find((event) => event.type === "error");
+      expect(error?.type === "error" && error.code).toBe(
+        CLAUDE_TOOL_ENV_SOURCE_FAILED,
+      );
+      const message = error?.type === "error" ? error.message : "";
+      expect(message).toContain("TypeError");
+      expect(message).not.toContain("hvs.ACME-SECRET");
+      expect(message).not.toContain("vault");
+    });
+  }
+
+  test("ClaudeCliDriver: a subclass buildEnv is the env the child gets", async () => {
+    let spawnedEnv: Record<string, string | undefined> | undefined;
+    class AcmeCli extends ClaudeCliDriver {
+      override buildEnv(
+        ...args: Parameters<ClaudeCliDriver["buildEnv"]>
+      ): Record<string, string> {
+        return { ...super.buildEnv(...args), GIT_ASKPASS: "/acme/askpass" };
+      }
+    }
+    const driver = new AcmeCli({
+      env: HOST,
+      toolEnv: { names: ["GH_TOKEN"] },
+      spawn: (_command, _args, options) => {
+        spawnedEnv = options.env;
+        return {
+          stdout: [
+            `${JSON.stringify({ type: "result", subtype: "success", result: "done", session_id: "s-1" })}\n`,
+          ],
+          stderr: [],
+          exited: Promise.resolve(0),
+        };
+      },
+    });
+    await drain(driver);
+    expect(spawnedEnv?.GIT_ASKPASS).toBe("/acme/askpass");
+    expect(spawnedEnv?.GH_TOKEN).toBe("gh-acme-token");
+  });
+
+  test("ClaudeAgentSdkDriver: a request's prototype getters reach the run", async () => {
+    const work = realpathSync.native(
+      mkdtempSync(join(import.meta.dir, ".tool-env-scratch-")),
+    );
+    try {
+      class AcmeRunRequest {
+        readonly provider = CLAUDE_PROVIDER;
+        readonly context = {} as never;
+        readonly instruction = "Open the Acme pull request.";
+        get workingDirectory(): string {
+          return work;
+        }
+      }
+      let cwd: string | undefined;
+      const driver = new ClaudeAgentSdkDriver({
+        env: HOST,
+        pathToClaudeCodeExecutable: "/fake/claude",
+        toolEnv: { names: ["GH_TOKEN"] },
+        sdk: {
+          query: ((input: { options?: { cwd?: string } }) => {
+            cwd = input.options?.cwd;
+            return (async function* () {})();
+          }) as never,
+        },
+      });
+      await drain(driver, new AcmeRunRequest());
+      expect(cwd).toBe(work);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test("ClaudeCliDriver: no source read for an aborted run or a refused one", async () => {
+    let calls = 0;
+    const toolEnv = {
+      names: ["GH_TOKEN"],
+      source: () => {
+        calls += 1;
+        return { GH_TOKEN: "gh-acme" };
+      },
+    };
+    const controller = new AbortController();
+    controller.abort();
+    await drain(cli(toolEnv), { ...REQUEST, abortSignal: controller.signal });
+    await drain(cli(toolEnv), {
+      ...REQUEST,
+      permissions: { mode: "workspace-write", allowedPaths: ["/tmp/acme"] },
+    });
+    expect(calls).toBe(0);
+  });
+
+  test("ClaudeAgentSdkDriver: no source read for a run refused by policy", async () => {
+    let calls = 0;
+    const driver = sdk({
+      names: ["GH_TOKEN"],
+      source: () => {
+        calls += 1;
+        return { GH_TOKEN: "gh-acme" };
+      },
+    });
+    const events = await drain(driver, {
+      ...REQUEST,
+      permissions: { mode: "workspace-write", allowedPaths: ["/tmp/acme"] },
+      workingDirectory: "/var/acme-outside",
+    });
+    expect(events.some((event) => event.type === "error")).toBe(true);
+    expect(calls).toBe(0);
+  });
 });

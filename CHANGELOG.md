@@ -23,18 +23,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   non-empty values are copied; `source` defaults to the driver's `env`.
   Names are compared without regard to case. Model names
   (`EXTERNAL_AGENT_MODEL_OVERRIDE`), debug switches and names the runtime
-  reads itself, `NODE_*` (except `NODE_EXTRA_CA_CERTS`) and `UV_*` included
+  reads itself, `NODE_*` (except `NODE_EXTRA_CA_CERTS` and
+  `NODE_AUTH_TOKEN`), `BUN_*`, `UV_*`, `OTEL_*` and `MCP_*` included
   (`EXTERNAL_AGENT_OPTION_UNSUPPORTED`), are refused
   when the driver is built, and a run whose MCP `{ env }` secret uses a
   `toolEnv` name ends with `EXTERNAL_AGENT_MCP_SECRET_UNENFORCEABLE`.
   `proxyPassthrough: true` copies the Codex proxy and certificate variables
   plus `NODE_EXTRA_CA_CERTS` (`CLAUDE_TOOL_ENV_PROXY_PASSTHROUGH`) from the
-  driver's `env`, as Codex does, unless `source` sets them. A run copies
-  the values once, so every env of the run holds the same ones. A source
-  function is called once per run, and one that throws or returns anything
-  but a plain object ends the run with the non-recoverable
-  `CLAUDE_TOOL_ENV_SOURCE_FAILED` `error` event and `completed`, without
-  spawning. See
+  driver's `env`, as Codex does, unless `source` sets them; the two
+  spellings of a proxy variable are one variable, so a run's own
+  `HTTPS_PROXY` also replaces the host's `https_proxy`. A run copies the
+  values once, after its policy refusals, so every env of the run holds the
+  same ones and a refused run calls no source. A source function is called
+  once per run, and one that throws or returns anything but a plain object
+  ends the run with the non-recoverable `CLAUDE_TOOL_ENV_SOURCE_FAILED`
+  `error` event (which names the error's class, not its message) and
+  `completed`, without spawning. `buildEnv(request, snapshot?)` is the
+  environment the run spawns with, so a subclass override applies. See
   [Tool environment](docs/external-agent-isolation.md#tool-environment-claude)
   and host duty 5 of the run spec.
 

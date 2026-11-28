@@ -873,14 +873,6 @@ export class ClaudeAgentSdkDriver {
   readonly #allowLocalBinding: boolean;
   readonly #allowBackgroundTasks: boolean;
   readonly #toolEnv: CheckedClaudeToolEnv | undefined;
-  // The toolEnv source read once per run, keyed by the run's own copy of
-  // the request (see run): every env the run builds (checks, options,
-  // session reads) holds the same values, even when two runs share one
-  // request object.
-  readonly #toolEnvSnapshots = new WeakMap<object, ClaudeToolEnvSnapshot>();
-  // The request a run's copy was made from: the session store factory is
-  // cached by it, so a retry with the same request reuses its store.
-  readonly #runOrigins = new WeakMap<object, ExternalAgentRunRequest>();
   readonly #strictBinaryResolution: boolean;
   // Maps an ADK session id -> the SDK session id captured from the
   // first turn's system/init (or result) message. Subsequent turns of the same
@@ -1098,12 +1090,8 @@ export class ClaudeAgentSdkDriver {
     // Every event leaves through the run's scrubber, which holds the MCP
     // secrets the run read; it is cleared when the run ends.
     const scrubber = new SecretScrubber();
-    // A copy per run: the toolEnv snapshot is keyed by it, so concurrent
-    // runs of one request object never share or delete each other's.
-    const runRequest = { ...request };
-    this.#runOrigins.set(runRequest, request);
     try {
-      for await (const event of this.#run(runRequest, scrubber)) {
+      for await (const event of this.#run(request, scrubber)) {
         yield scrubber.scrubDeep(event).value;
       }
     } finally {
@@ -1214,12 +1202,6 @@ export class ClaudeAgentSdkDriver {
       if (name !== BRIDGE_MCP_SERVER) mcpEvents.servers.add(name);
     }
     try {
-      // One read of the toolEnv source for the whole run, inside the try so
-      // a source that throws ends the run with an error event.
-      this.#toolEnvSnapshots.set(
-        request,
-        readClaudeToolEnvSource(this.#toolEnv, this.#env),
-      );
       // A session store factory that cannot build its store ends the run
       // here, before the SDK is loaded: a store that fails inside append()
       // would only be reported as mirror_error and the run would go on
@@ -1229,16 +1211,6 @@ export class ClaudeAgentSdkDriver {
         this.#outputCheck ??= structuredOutputCheck(this.#caps.outputSchema);
         outputCheck = await this.#outputCheck;
       }
-      // A model variable in the child environment would change the model
-      // the runtime runs: refuse before anything else.
-      const envRefusal = modelEnvRefusal(
-        "ClaudeAgentSdkDriver",
-        this.buildEnv(request),
-        isClaudeModelEnv,
-      );
-      if (envRefusal) {
-        throw envRefusal;
-      }
       if (offDisk && stringValue(request.runtimeSession?.id) !== undefined) {
         throw new ExternalAgentPolicyError(
           EXTERNAL_AGENT_MCP_SECRET_UNENFORCEABLE,
@@ -1246,8 +1218,11 @@ export class ClaudeAgentSdkDriver {
         );
       }
       // Declared MCP servers: network, stdio, then whether the run can keep
-      // their secrets from the agent. Nothing is read yet.
-      const stdioForRun = this.checkMcpServersForRun(request);
+      // their secrets from the agent. Nothing is read yet, the toolEnv
+      // source included: its values cannot change the answer (a toolEnv
+      // name is never a debug switch, and an { env } secret that uses one is
+      // refused by name, set or not).
+      const stdioForRun = this.checkMcpServersForRun(request, {});
       // Shell writes that the sandbox cannot keep inside allowedPaths: refuse
       // before anything starts.
       const webTools = this.isolationPlan(request).unenforceableWebTools;
@@ -1263,6 +1238,21 @@ export class ClaudeAgentSdkDriver {
           `Claude Agent SDK cannot enforce allowedPaths: ${shellPaths}. Set the working directory inside allowedPaths, remove the shell tools (tools without Bash), or drop allowedPaths.`,
         );
       }
+      // One read of the toolEnv source for the whole run, after the policy
+      // refusals (a run refused here mints no token) and inside the try, so
+      // a source that fails ends the run with an error event. Every env the
+      // run builds (checks, options, session reads) gets this snapshot.
+      const toolEnvSnapshot = readClaudeToolEnvSource(this.#toolEnv, this.#env);
+      // A model variable in the child environment would change the model
+      // the runtime runs.
+      const envRefusal = modelEnvRefusal(
+        "ClaudeAgentSdkDriver",
+        this.buildEnv(request, toolEnvSnapshot),
+        isClaudeModelEnv,
+      );
+      if (envRefusal) {
+        throw envRefusal;
+      }
       // Inside the try: a missing SDK package becomes an error event, like
       // every other failure, instead of a throw out of the agent.
       const sdk = await this.loadSdk();
@@ -1274,7 +1264,12 @@ export class ClaudeAgentSdkDriver {
         request,
         resolvedResume,
       );
-      const built = await this.buildRunOptions(request, sdk, resolvedResume);
+      const built = await this.buildRunOptions(
+        request,
+        sdk,
+        resolvedResume,
+        toolEnvSnapshot,
+      );
       let options = built.options;
       const isolation = this.isolationPlan(request);
       const declared = this.declaredMcpServers();
@@ -1335,7 +1330,7 @@ export class ClaudeAgentSdkDriver {
       if (policySetsPaths(request.permissions)) {
         sessionReads = {
           sessionId: undefined,
-          configDir: claudeConfigDir(this.buildEnv(request)),
+          configDir: claudeConfigDir(this.buildEnv(request, toolEnvSnapshot)),
           workingDirectory: request.workingDirectory ?? process.cwd(),
           allowedCalls: new Map(),
         };
@@ -1740,7 +1735,6 @@ export class ClaudeAgentSdkDriver {
         };
       }
     } finally {
-      this.#toolEnvSnapshots.delete(request);
       if (query) {
         await this.disposeQuery(query, completed);
       }
@@ -1814,9 +1808,7 @@ export class ClaudeAgentSdkDriver {
     if (typeof configured !== "function") {
       return configured;
     }
-    // Keyed by the caller's request, not the run's copy of it.
-    const key = this.#runOrigins.get(request) ?? request;
-    const cached = this.#resolvedStores.get(key);
+    const cached = this.#resolvedStores.get(request);
     if (cached) {
       return cached;
     }
@@ -1826,7 +1818,7 @@ export class ClaudeAgentSdkDriver {
     } catch (error) {
       throw new SessionStoreUnavailableError(error);
     }
-    this.#resolvedStores.set(key, store);
+    this.#resolvedStores.set(request, store);
     return store;
   }
 
@@ -1838,6 +1830,9 @@ export class ClaudeAgentSdkDriver {
    * @param request - The run request.
    * @param resume - SDK session id to resume; defaults to the configured
    * `resumeSessionId`.
+   * @param toolEnvSnapshot - The run's one read of the `toolEnv` source,
+   * which the run passes; omitted, {@link ClaudeAgentSdkDriver.buildEnv}
+   * reads the source again.
    * @remarks A `maxBudgetUsd` function is called on every call of this
    * method (and of `buildOptionsForRun`), so inspecting the options calls
    * it too; `run()` calls it once per `query()` call.
@@ -1849,6 +1844,7 @@ export class ClaudeAgentSdkDriver {
   buildOptions(
     request: ExternalAgentRunRequest,
     resume: string | undefined = this.#resumeSessionId,
+    toolEnvSnapshot?: ClaudeToolEnvSnapshot,
   ): ClaudeAgentSdkOptions {
     // A function is read here, once per query() call, and first: a refusal
     // leaves no abort listener behind.
@@ -1857,7 +1853,10 @@ export class ClaudeAgentSdkDriver {
     const options: ClaudeAgentSdkOptions = {
       cwd: request.workingDirectory,
       // The pin joins the environment after the refusal checked it.
-      env: withModelPins(this.buildEnv(request), this.#smallFastModel),
+      env: withModelPins(
+        this.buildEnv(request, toolEnvSnapshot),
+        this.#smallFastModel,
+      ),
       abortController: this.buildAbortController(request),
       permissionMode: permission.permissionMode,
       additionalDirectories: request.permissions?.allowedPaths
@@ -2178,15 +2177,21 @@ export class ClaudeAgentSdkDriver {
    * `env` one (they win over `toolEnv`), and
    * `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` unless `allowBackgroundTasks`.
    * Nothing else is inherited. {@link ClaudeAgentSdkDriver.run} adds the
-   * run's private temp directory (`CLAUDE_CODE_TMPDIR`, `TMPDIR`). Inside a
-   * run the `toolEnv` values come from the run's one read of the source; a
-   * direct call outside a run reads the source again.
+   * run's private temp directory (`CLAUDE_CODE_TMPDIR`, `TMPDIR`).
    *
    * @param request - The run request.
+   * @param toolEnvSnapshot - The run's one read of the `toolEnv` source,
+   * which the run passes to every call; omitted, the source is read again.
    * @returns The environment to pass to the SDK.
+   * @throws ClaudeToolEnvSourceError when the snapshot is omitted and the
+   * source function fails.
    */
   buildEnv(
     request: ExternalAgentRunRequest,
+    toolEnvSnapshot: ClaudeToolEnvSnapshot = readClaudeToolEnvSource(
+      this.#toolEnv,
+      this.#env,
+    ),
   ): Record<string, string | undefined> {
     const env: Record<string, string | undefined> = {};
 
@@ -2207,10 +2212,11 @@ export class ClaudeAgentSdkDriver {
     env.CLAUDE_AGENT_SDK_CLIENT_APP = "adk-llm-bridge";
 
     const credentials = credentialEnv(request);
-    const snapshot = this.#toolEnvSnapshots.has(request)
-      ? (this.#toolEnvSnapshots.get(request) as ClaudeToolEnvSnapshot)
-      : readClaudeToolEnvSource(this.#toolEnv, this.#env);
-    Object.assign(env, claudeToolEnvValues(snapshot, credentials), credentials);
+    Object.assign(
+      env,
+      claudeToolEnvValues(toolEnvSnapshot, credentials),
+      credentials,
+    );
     applyBackgroundTaskSetting(env, this.#allowBackgroundTasks);
     if (hasMcpSecrets(this.#mcpServers)) {
       // An MCP result too large to inline stays inline (truncated) instead of
@@ -2230,6 +2236,7 @@ export class ClaudeAgentSdkDriver {
    */
   private checkMcpServersForRun(
     request: ExternalAgentRunRequest,
+    toolEnvSnapshot: ClaudeToolEnvSnapshot,
   ): Map<string, { command: string; args: string[] }> {
     const stdio = new Map<string, { command: string; args: string[] }>();
     if (this.#mcpServers.length === 0) return stdio;
@@ -2265,7 +2272,7 @@ export class ClaudeAgentSdkDriver {
       policy: request.permissions,
       workingDirectory: request.workingDirectory ?? process.cwd(),
       readPtraceScope: mcpSecretHost.readPtraceScope,
-      childEnv: this.buildEnv(request),
+      childEnv: this.buildEnv(request, toolEnvSnapshot),
       toolEnvNames: claudeToolEnvNames(this.#toolEnv),
     });
     return stdio;
@@ -2732,8 +2739,9 @@ export class ClaudeAgentSdkDriver {
     request: ExternalAgentRunRequest,
     sdk: ClaudeAgentSdkLike,
     resume: string | undefined,
+    toolEnvSnapshot?: ClaudeToolEnvSnapshot,
   ): Promise<{ options: ClaudeAgentSdkOptions; bridgeTools: string[] }> {
-    const options = this.buildOptions(request, resume);
+    const options = this.buildOptions(request, resume, toolEnvSnapshot);
     const exposeSubAgents =
       Boolean(request.toolGateway) && (request.subAgents?.length ?? 0) > 0;
     const adkDeclarations = request.adkTools?.declarations ?? [];

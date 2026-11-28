@@ -634,6 +634,12 @@ The library is pure. It decides what a spec may ask for. The host enforces it.
    with the driver's `toolEnv` option (`{ names: spec.env, source }`), not
    as a credential: see
    [Tool environment](external-agent-isolation.md#tool-environment-claude).
+   The grammar accepts some names a Claude lane cannot pass, because Claude
+   Code or its runtime reads them itself: `NODE_*` other than
+   `NODE_EXTRA_CA_CERTS` and `NODE_AUTH_TOKEN` (so `NODE_ENV`), `BUN_*`,
+   `ANTHROPIC_*`, `CLAUDE_*`, `OTEL_*`, `MCP_*` and the others that section
+   lists. The driver refuses such a spec's names when it is built, so run
+   that spec on another lane or drop the name.
 6. **Run the QA commands.** Run each command as an argument list, in the
    project root, without a shell. Publication waits until every command
    succeeds.

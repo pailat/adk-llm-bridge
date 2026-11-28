@@ -736,35 +736,6 @@ export class ClaudeCliDriver extends SubprocessJsonlDriver {
     }
     const isolation = this.isolationPlan(request);
     const args = this.buildArgs(request);
-    let toolEnvSnapshot: ClaudeToolEnvSnapshot;
-    try {
-      toolEnvSnapshot = readClaudeToolEnvSource(this.#toolEnv, this.#env);
-    } catch (error) {
-      if (!(error instanceof ClaudeToolEnvSourceError)) throw error;
-      // A toolEnv source that fails (a token it cannot mint) ends the run
-      // like a refusal: nothing is spawned.
-      yield {
-        type: "error",
-        message: `ClaudeCliDriver: ${error.message}`,
-        code: error.code,
-        recoverable: false,
-        timestamp: Date.now(),
-      };
-      yield { type: "completed", exitCode: 1, timestamp: Date.now() };
-      return;
-    }
-    const env = this.#buildEnv(request, toolEnvSnapshot);
-
-    const envRefusal = modelEnvRefusal(
-      "ClaudeCliDriver",
-      env,
-      isClaudeModelEnv,
-    );
-    if (envRefusal) {
-      yield policyErrorEvent(envRefusal);
-      yield { type: "completed", exitCode: 1, timestamp: Date.now() };
-      return;
-    }
 
     if (isolation.unenforceableWebTools) {
       yield policyErrorEvent(
@@ -788,6 +759,38 @@ export class ClaudeCliDriver extends SubprocessJsonlDriver {
 
     const signal = resolveAbortSignal(request);
     if (signal?.aborted) {
+      return;
+    }
+
+    // The toolEnv source is read last of all checks, so a run that spawns
+    // nothing does not use up a token the source mints.
+    let toolEnvSnapshot: ClaudeToolEnvSnapshot;
+    try {
+      toolEnvSnapshot = readClaudeToolEnvSource(this.#toolEnv, this.#env);
+    } catch (error) {
+      if (!(error instanceof ClaudeToolEnvSourceError)) throw error;
+      // A toolEnv source that fails (a token it cannot mint) ends the run
+      // like a refusal: nothing is spawned.
+      yield {
+        type: "error",
+        message: `ClaudeCliDriver: ${error.message}`,
+        code: error.code,
+        recoverable: false,
+        timestamp: Date.now(),
+      };
+      yield { type: "completed", exitCode: 1, timestamp: Date.now() };
+      return;
+    }
+    const env = this.buildEnv(request, toolEnvSnapshot);
+
+    const envRefusal = modelEnvRefusal(
+      "ClaudeCliDriver",
+      env,
+      isClaudeModelEnv,
+    );
+    if (envRefusal) {
+      yield policyErrorEvent(envRefusal);
+      yield { type: "completed", exitCode: 1, timestamp: Date.now() };
       return;
     }
 
@@ -1084,21 +1087,23 @@ export class ClaudeCliDriver extends SubprocessJsonlDriver {
    * of the same name wins), and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`
    * unless `allowBackgroundTasks`. Nothing else is inherited.
    * {@link ClaudeCliDriver.run} adds the run's private temp directory
-   * (`CLAUDE_CODE_TMPDIR`, `TMPDIR`).
+   * (`CLAUDE_CODE_TMPDIR`, `TMPDIR`). The run spawns the child with what
+   * this method returns, so a subclass that overrides it changes the
+   * child's environment (the model-variable refusal still checks it).
    *
    * @param request - The run request.
+   * @param toolEnvSnapshot - The run's one read of the `toolEnv` source,
+   * which the run passes; omitted, the source is read again.
    * @returns The environment to pass to the process.
+   * @throws ClaudeToolEnvSourceError when the snapshot is omitted and the
+   * source function fails.
    */
-  buildEnv(request: ExternalAgentRunRequest): Record<string, string> {
-    return this.#buildEnv(
-      request,
-      readClaudeToolEnvSource(this.#toolEnv, this.#env),
-    );
-  }
-
-  #buildEnv(
+  buildEnv(
     request: ExternalAgentRunRequest,
-    toolEnvSnapshot: ClaudeToolEnvSnapshot,
+    toolEnvSnapshot: ClaudeToolEnvSnapshot = readClaudeToolEnvSource(
+      this.#toolEnv,
+      this.#env,
+    ),
   ): Record<string, string> {
     // The config directories let Claude Code use its existing local
     // OAuth/native login cache without the bridge storing secrets.

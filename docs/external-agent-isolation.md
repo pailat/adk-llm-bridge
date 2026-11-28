@@ -1550,13 +1550,27 @@ new ClaudeAgentSdkDriver({
   plus the CA variable Node-based tools read. Like Codex, it reads them from
   the host: the driver's `env`, even when `source` is set (a `source` that
   returns only secrets still gets the host's proxy). A set, non-empty value
-  in `source` wins, so a run can use its own proxy. This holds when a proxy
-  name is also in `names` (for example from a run spec's `env`).
+  in `source` wins, so a run can use its own proxy. The two spellings of a
+  proxy variable (`HTTPS_PROXY` and `https_proxy`, and so on) are one
+  variable: when `source` sets either one, neither comes from the host,
+  and the spelling `source` leaves unset gets the value of the one it
+  sets. So curl, git and Python, which read the lower-case one first, use
+  the run's proxy too. This holds when a proxy name is also in `names`
+  (for example from a run spec's `env`), in any case: `No_Proxy` is passed
+  as `NO_PROXY` and `no_proxy`, never as a third spelling.
 - **A `source` function that throws, or returns anything but a plain
   object** (a Promise, `null`, `undefined`, an array), ends the run with
   the non-recoverable `CLAUDE_TOOL_ENV_SOURCE_FAILED` `error` event and
   `completed` (exit code 1), on both drivers. Nothing is spawned, and the
-  function is not called again in that run.
+  function is not called again in that run. The event names only the class
+  of what was thrown, not its message, which may hold a token.
+- **When the source is read:** after the run's policy refusals (and, in the
+  CLI driver, its abort check), just before the child environment is
+  built. A run that is refused or already aborted does not call the
+  function, so it mints no token it would not use. `buildEnv(request,
+  snapshot)` is the environment the child gets: a subclass that overrides
+  it changes the spawned environment, and a call without `snapshot` reads
+  the source again.
 - **Refused when the driver is built:**
   - a name that breaks the grammar or repeats: `InputValidationError`;
   - a model name (the rule of
@@ -1566,12 +1580,17 @@ new ClaudeAgentSdkDriver({
     `CLAUDE_CODE_DEBUG*`): `EXTERNAL_AGENT_OPTION_UNSUPPORTED`;
   - a name the driver sets or the runtime reads itself (`PATH`, `HOME`,
     `USER`, `SHELL`, `XDG_CONFIG_HOME`, `TMPDIR`,
-    `ENABLE_MCP_LARGE_OUTPUT_FILES`, `ANTHROPIC_*`, `CLAUDE_*`,
-    `NODE_*` except `NODE_EXTRA_CA_CERTS` (so `NODE_OPTIONS`, `NODE_PATH`
-    and `NODE_TLS_REJECT_UNAUTHORIZED`, which would turn off TLS checks on
-    the model traffic), `UV_*`, `BUN_OPTIONS`, `LD_PRELOAD`,
-    `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_*`):
-    `EXTERNAL_AGENT_OPTION_UNSUPPORTED`.
+    `ENABLE_MCP_LARGE_OUTPUT_FILES`, `ENABLE_TOOL_SEARCH`,
+    `MAX_THINKING_TOKENS`, `MAX_MCP_OUTPUT_TOKENS`, `BASH_DEFAULT_TIMEOUT_MS`,
+    `BASH_MAX_TIMEOUT_MS`, `BASH_MAX_OUTPUT_LENGTH`, `USE_BUILTIN_RIPGREP`,
+    `ANTHROPIC_*`, `CLAUDE_*`, `DISABLE_*`, `MCP_*`, `OTEL_*` (telemetry
+    exporters), `NODE_*` except `NODE_EXTRA_CA_CERTS` and `NODE_AUTH_TOKEN`
+    (so `NODE_ENV`, `NODE_OPTIONS`, `NODE_PATH` and
+    `NODE_TLS_REJECT_UNAUTHORIZED`, which would turn off TLS checks on the
+    model traffic), `BUN_*` (the runtime of the Claude Code binary:
+    `BUN_INSPECT` opens an inspector, `BUN_CONFIG_VERBOSE_FETCH` logs
+    request headers), `UV_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`,
+    `DYLD_*`): `EXTERNAL_AGENT_OPTION_UNSUPPORTED`.
 - **Refused at run time:** an MCP `{ env }` secret that uses a `toolEnv`
   name, with `EXTERNAL_AGENT_MCP_SECRET_UNENFORCEABLE` (see
   [When a secret is refused](#when-a-secret-is-refused)).
