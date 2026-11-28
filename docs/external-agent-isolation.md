@@ -1324,6 +1324,9 @@ A run with a declared secret ends with
   shell term does not apply there; it applies again when the shell runs
   without that sandbox, that is with `allowNetwork: true` (with or without
   `allowedPaths`) or `allowUnsandboxedShell: true`;
+- an `{ env }` variable is a name in the driver's
+  [`toolEnv`](#tool-environment-claude), a `proxyPassthrough` one included
+  (set or not, ignoring case);
 - an `{ env }` variable is also in Claude Code's own environment (for
   example a credential variable added to the provider's `envAllowlist`), or a
   resolved value appears in one of that environment's values: Claude Code's
@@ -1589,6 +1592,91 @@ then its own memory; the fx CLI driver uses its `resumeSessionId` first, then
 `runtimeSession.id`, then the id saved in ADK session state
 (`persistSession: false` refuses it). With a declared MCP secret the Claude Agent SDK driver resumes nothing (see
 [Transcripts on disk](#transcripts-on-disk)). `ExternalAgent` never sets it.
+
+### Tool environment (Claude)
+
+A credential is for the model. A variable the agent's tools need (a `gh`
+token, a git credential helper, a proxy or a CA bundle) goes through the
+`toolEnv` option of `ClaudeAgentSdkDriver` and `ClaudeCliDriver`, so it is
+not dressed up as a model credential:
+
+```ts
+new ClaudeAgentSdkDriver({
+  toolEnv: {
+    names: ["GH_TOKEN", "GIT_ASKPASS"], // for example a run spec's `env`
+    source: () => acmeSecrets.forRun(), // default: the driver's `env`
+    proxyPassthrough: true,
+  },
+});
+```
+
+- **Off by default.** Without `toolEnv` the child environment is exactly
+  what it was before the option existed.
+- **Only the listed names.** Each name must match the run-spec env grammar
+  (`[A-Za-z_][A-Za-z0-9_]{0,127}`) and appear once, compared without
+  regard to case (Windows treats `GH_TOKEN` and `gh_token` as one
+  variable). Only set, non-empty string values are copied; the source is
+  never copied whole. `source` is a record or a function. A function is
+  called once per run (two runs that share one request object each call it
+  once) and must return a plain object synchronously. The run copies the
+  values of its names once, so every check of the run sees the values the
+  child gets, even when the source object or the driver `env` changes
+  during the run, and a host can mint one token per run. A credential
+  variable of the same name, in any case, wins.
+- **`proxyPassthrough: true`** also copies `HTTPS_PROXY`, `HTTP_PROXY`,
+  `NO_PROXY` (both cases), `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  `NODE_EXTRA_CA_CERTS`: the Codex SDK driver's list without `CODEX_HOME`,
+  plus the CA variable Node-based tools read. Like Codex, it reads them from
+  the host: the driver's `env`, even when `source` is set (a `source` that
+  returns only secrets still gets the host's proxy). A set, non-empty value
+  in `source` wins, so a run can use its own proxy. The two spellings of a
+  proxy variable (`HTTPS_PROXY` and `https_proxy`, and so on) are one
+  variable: when `source` sets either one, neither comes from the host,
+  and the spelling `source` leaves unset gets the value of the one it
+  sets. So curl, git and Python, which read the lower-case one first, use
+  the run's proxy too. This holds when a proxy name is also in `names`
+  (for example from a run spec's `env`), in any case: `No_Proxy` is passed
+  as `NO_PROXY` and `no_proxy`, never as a third spelling.
+- **A `source` function that throws, or returns anything but a plain
+  object** (a Promise, `null`, `undefined`, an array), ends the run with
+  the non-recoverable `CLAUDE_TOOL_ENV_SOURCE_FAILED` `error` event and
+  `completed` (exit code 1), on both drivers. Nothing is spawned, and the
+  function is not called again in that run. The event names only the class
+  of what was thrown, not its message, which may hold a token.
+- **When the source is read:** after the run's policy refusals (and, in the
+  CLI driver, its abort check), just before the child environment is
+  built. A run that is refused or already aborted does not call the
+  function, so it mints no token it would not use. `buildEnv(request,
+  snapshot)` is the environment the child gets: a subclass that overrides
+  it changes the spawned environment, and a call without `snapshot` reads
+  the source again.
+- **Refused when the driver is built:**
+  - a name that breaks the grammar or repeats: `InputValidationError`;
+  - a model name (the rule of
+    [Model variables in the environment](#model-variables-in-the-environment)):
+    `EXTERNAL_AGENT_MODEL_OVERRIDE`;
+  - a debug switch (`DEBUG`, `ANTHROPIC_LOG`, `CLAUDE_DEBUG`,
+    `CLAUDE_CODE_DEBUG*`): `EXTERNAL_AGENT_OPTION_UNSUPPORTED`;
+  - a name the driver sets or the runtime reads itself (`PATH`, `HOME`,
+    `USER`, `SHELL`, `XDG_CONFIG_HOME`, `TMPDIR`,
+    `ENABLE_MCP_LARGE_OUTPUT_FILES`, `ENABLE_TOOL_SEARCH`,
+    `MAX_THINKING_TOKENS`, `MAX_MCP_OUTPUT_TOKENS`, `BASH_DEFAULT_TIMEOUT_MS`,
+    `BASH_MAX_TIMEOUT_MS`, `BASH_MAX_OUTPUT_LENGTH`, `USE_BUILTIN_RIPGREP`,
+    `ANTHROPIC_*`, `CLAUDE_*`, `DISABLE_*`, `MCP_*`, `OTEL_*` (telemetry
+    exporters), `NODE_*` except `NODE_EXTRA_CA_CERTS` and `NODE_AUTH_TOKEN`
+    (so `NODE_ENV`, `NODE_OPTIONS`, `NODE_PATH` and
+    `NODE_TLS_REJECT_UNAUTHORIZED`, which would turn off TLS checks on the
+    model traffic), `BUN_*` (the runtime of the Claude Code binary:
+    `BUN_INSPECT` opens an inspector, `BUN_CONFIG_VERBOSE_FETCH` logs
+    request headers), `UV_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`,
+    `DYLD_*`): `EXTERNAL_AGENT_OPTION_UNSUPPORTED`.
+- **Refused at run time:** an MCP `{ env }` secret that uses a `toolEnv`
+  name, with `EXTERNAL_AGENT_MCP_SECRET_UNENFORCEABLE` (see
+  [When a secret is refused](#when-a-secret-is-refused)).
+
+Every variable in `toolEnv` reaches the agent: its tools inherit Claude
+Code's environment, and a shell tool can print it. Pass only what the
+agent's tools are meant to use.
 
 ## Cancel and host signals
 

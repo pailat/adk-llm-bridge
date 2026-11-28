@@ -66,6 +66,16 @@ export type {
   ClaudeMessageParam,
   SDKUserMessage,
 } from "./driver/claude-message-mapper.js";
+// ClaudeToolEnvSnapshot is named by the drivers' public `buildEnv()`.
+export type {
+  ClaudeToolEnv,
+  ClaudeToolEnvSnapshot,
+  ClaudeToolEnvSource,
+} from "./driver/claude-tool-env.js";
+export {
+  CLAUDE_TOOL_ENV_PROXY_PASSTHROUGH,
+  CLAUDE_TOOL_ENV_SOURCE_FAILED,
+} from "./driver/claude-tool-env.js";
 export type {
   CodexCliDriverConfig,
   CodexCliSpawn,
