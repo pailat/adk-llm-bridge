@@ -487,19 +487,66 @@ describe("JsonlWorkflowEventExporter across processes", () => {
       await seedCrashedTakeover(directory, deadPid, "dead-writer");
       const before = (await readdir(directory)).sort();
       const child = spawnScript(takeoverChild, "winrefused", directory, "x");
-      const [state, code, , lastRename, ...message] = (
+      const [state, code, detailsCode, , lastRename, ...message] = (
         (await child.nextLine()) ?? ""
       ).split(" ");
-      expect([state, code]).toEqual([
+      expect([state, code, detailsCode]).toEqual([
         "refused",
         "WORKFLOW_STORAGE_UNAVAILABLE",
+        "EPERM",
       ]);
-      expect(message.join(" ")).toContain("(EPERM)");
-      // No rename is tried once the 5 second takeover wait has ended.
-      expect(Number(lastRename)).toBeLessThan(5_100);
+      expect(message.join(" ")).toBe(
+        "The event directory lock could not be taken (EPERM)",
+      );
+      // No rename is tried once the 5 second takeover wait has ended, even by
+      // a takeover that started just before and reached its rename after. The
+      // wait starts before the first try of the lock this is timed from.
+      expect(Number(lastRename)).toBeLessThan(5_000);
       // The stale lock is still there, so the claim the dead claimer left
       // for it stays: removing it would let two processes hold a claim.
       expect((await readdir(directory)).sort()).toEqual(before);
+      expect(await child.proc.exited).toBe(0);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  test.skipIf(!isBun)(
+    "an exporter that waits for a live takeover claim does not open the lock, so that Windows does not refuse the claimer's rename",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const child = spawnScript(takeoverChild, "winwait", directory, "exec-v");
+      const lines = [
+        await child.nextLine(),
+        await child.nextLine(),
+        await child.nextLine(),
+      ];
+      expect(lines.slice(0, 2)).toEqual([
+        "first holding",
+        "second refused WORKFLOW_STORAGE_UNAVAILABLE",
+      ]);
+      // The waiter reads the lock once to learn whose takeover it is, then
+      // only the claim, while the claimer is about to rename over the lock.
+      expect(Number(lines[2]?.split(" ")[1])).toBeLessThanOrEqual(1);
+      expect(await child.proc.exited).toBe(0);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  test.skipIf(!isBun)(
+    "on Windows, a takeover that ends waiting for another live claim does not blame an earlier refused rename",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const child = spawnScript(takeoverChild, "winblame", directory, "exec-b");
+      expect([await child.nextLine(), await child.nextLine()]).toEqual([
+        "first refused WORKFLOW_STORAGE_UNAVAILABLE none The event directory lock could not be taken",
+        "second holding",
+      ]);
       expect(await child.proc.exited).toBe(0);
     },
     60_000,
@@ -514,14 +561,18 @@ describe("JsonlWorkflowEventExporter across processes", () => {
       const directory = await tempDirectory();
       await seedCrashedTakeover(directory, deadPid, "dead-writer");
       const child = spawnScript(takeoverChild, "eperm", directory, "exec-x");
-      const [state, code, elapsed, ...message] = (
+      const [state, code, detailsCode, elapsed, ...message] = (
         (await child.nextLine()) ?? ""
       ).split(" ");
-      expect([state, code]).toEqual([
+      // The same error as on Windows, where the refusal is retried first.
+      expect([state, code, detailsCode]).toEqual([
         "refused",
         "WORKFLOW_STORAGE_UNAVAILABLE",
+        "EPERM",
       ]);
-      expect(message.join(" ")).toContain("(EPERM)");
+      expect(message.join(" ")).toBe(
+        "The event directory lock could not be taken (EPERM)",
+      );
       // Well under the 5 second takeover wait.
       expect(Number(elapsed)).toBeLessThan(2_000);
       const staging = (await readdir(directory)).filter((name) =>

@@ -211,17 +211,21 @@ with the file-system store fix; this section does not repeat it.
   open. The JSONL exporter keeps no file open between calls, so this matters
   in two places. When something else holds a file at the moment `prune`
   deletes it, that call rejects with the file system error and can be
-  repeated. When a lock takeover renames its lock over the stale one while
-  another exporter is reading the lock, the rename is refused; the claimer
-  tries it again for about 300 ms under its claim, then gives its own claim up
+  repeated. A lock takeover renames its lock over the stale one, and that
+  rename is refused while another process has the lock open. Exporters that
+  wait for a takeover read only its claim file, not the lock, so they do not
+  cause this themselves. When the rename is refused anyway, the claimer tries
+  it again for about 300 ms under its claim, then gives its own claim up
   (claims that dead claimers left for the stale lock stay while it does) and
-  starts over until the 5 second wait for the lock ends; no rename is tried
-  after that. Many exporters starting together on a stale lock can therefore
-  all fail with `WORKFLOW_STORAGE_UNAVAILABLE`; starting them again succeeds.
-  The error names the code of the last refused rename (for example
-  `(EPERM)`, also in `details.code` and as its `cause`), so a lock that can
-  never be replaced, such as a read-only file, shows up as such. Releasing the
-  writer lock ignores a failed delete, as on POSIX.
+  starts over until the 5 second wait for the lock ends. Once a rename has
+  been refused, no rename is tried after that wait ends. A process that keeps
+  the lock open for the whole wait therefore makes the takeover fail with
+  `WORKFLOW_STORAGE_UNAVAILABLE`, and trying again succeeds once it closes
+  the lock. When the last try ended in a refused rename, the error names its
+  code (for example `(EPERM)`, also in `details.code` and as its `cause`), as
+  it does at once on other systems, so a lock that can never be replaced,
+  such as a read-only file, is told apart from waiting for another exporter.
+  Releasing the writer lock ignores a failed delete, as on POSIX.
 
 ### Known limits of the JSONL exporter lock
 
@@ -239,8 +243,9 @@ with the file-system store fix; this section does not repeat it.
   the file system calls Node offers, and the writer notices the loss at its
   next heartbeat or write and stops. On Windows the rename fails while another
   process has the lock open; the claimer then tries again. On other systems a
-  refused rename (a lock that cannot be replaced) fails the takeover at once
-  with the file system error.
+  refused rename (a lock that cannot be replaced) fails the takeover at once,
+  with the same error and `details.code` that Windows gives when its wait
+  ends.
 - **A paused writer can release a lock that was taken over.** Closing reads
   the lock and deletes it if it still holds the writer's token. A writer
   paused for more than 60 seconds can have its lock replaced by a takeover

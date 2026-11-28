@@ -25,10 +25,24 @@
  *   and `lock first` or `lock other`.
  * - `try`: tries the directory once without stopping and prints the result.
  * - `eperm`: every rename onto the lock fails with EPERM, as for a lock file
- *   that cannot be replaced. Prints `refused <code> <elapsedMs> <message>`.
+ *   that cannot be replaced. Prints
+ *   `refused <code> <detailsCode> <elapsedMs> <message>`.
  * - `winrefused`: as on Windows, where a refused rename is tried again; every
- *   rename onto the lock fails with EPERM. Prints
- *   `refused <code> <elapsedMs> <lastRenameMs> <message>`.
+ *   rename onto the lock fails with EPERM, and from 4.5 seconds after the
+ *   first try of the lock, creating the replacement takes 600 ms, so that a
+ *   takeover starts just before the wait ends and reaches its rename after.
+ *   Prints `refused <code> <detailsCode> <elapsedMs> <lastRenameMs> <message>`,
+ *   with the last rename timed from the first try of the lock.
+ * - `winwait`: as on Windows; two exporters in this process. The first stops
+ *   for 300 ms right before it renames its lock over the stale one, and the
+ *   second tries the directory during that stop. Prints `first <result>`,
+ *   `second <result>` and `lockreads <n>`, the times the lock was opened to
+ *   be read during the stop.
+ * - `winblame`: as on Windows; two exporters in this process. The renames of
+ *   the first are refused until it gives its claim up; then the second takes
+ *   the claim and holds it, before its own rename, until the first fails at
+ *   the end of its wait. Prints `first <result> <detailsCode> <message>` and
+ *   `second <result>`.
  * - `winretry`: as on Windows; the first two renames onto the lock fail with
  *   EPERM, as while another process has the lock open. Prints the result and
  *   the number of renames tried onto the lock.
@@ -55,6 +69,8 @@ if (
     "eperm",
     "winrefused",
     "winretry",
+    "winwait",
+    "winblame",
   ].includes(stopAt ?? "") ||
   !directory ||
   !executionId
@@ -62,7 +78,7 @@ if (
   console.error("usage: <mode> <directory> <executionId>");
   process.exit(2);
 }
-if (stopAt === "winrefused" || stopAt === "winretry") {
+if (["winrefused", "winretry", "winwait", "winblame"].includes(stopAt)) {
   // The exporter reads the platform when it decides how to treat a refused
   // rename, so this runs its Windows path on any system.
   Object.defineProperty(process, "platform", { value: "win32" });
@@ -109,6 +125,16 @@ let renamedLock: string | undefined;
 // Renames tried onto the lock, and when the last one was tried.
 let lockRenames = 0;
 let lastLockRename = 0;
+// When the lock was first tried, and how often it was opened to be read.
+let firstLockTouch = 0;
+let lockReads = 0;
+// Set in `winwait` and `winblame` mode: runs before a rename onto the lock,
+// which is refused when it returns `true`.
+let beforeLockRename: (() => Promise<boolean>) | undefined;
+// Set in `winblame` mode: runs when a takeover claim is removed.
+let afterClaimRemoved: (() => Promise<unknown>) | undefined;
+// Set in `winblame` mode: runs when a takeover claim is created.
+let afterClaim: (() => void) | undefined;
 
 async function lockChanged(path: string): Promise<void> {
   if (!claimed || basename(path) !== ".writer.lock") return;
@@ -122,16 +148,25 @@ mock.module("node:fs/promises", () => ({
   link: async (from: string, to: string) => {
     await real.link(from, to);
     claimed = true;
+    afterClaim?.();
   },
   unlink: async (path: string) => {
     await real.unlink(path);
+    const name = basename(String(path));
+    if (name.startsWith(".writer.lock.takeover-") && !name.endsWith(".tmp")) {
+      const run = afterClaimRemoved;
+      afterClaimRemoved = undefined;
+      await run?.();
+    }
     await lockChanged(String(path));
   },
   rename: async (from: string, to: string) => {
     if (basename(String(to)) === ".writer.lock") {
       lockRenames += 1;
+      const refuse = (await beforeLockRename?.()) ?? false;
       lastLockRename = Date.now();
       if (
+        refuse ||
         stopAt === "eperm" ||
         stopAt === "winrefused" ||
         (stopAt === "winretry" && lockRenames <= 2)
@@ -146,10 +181,22 @@ mock.module("node:fs/promises", () => ({
     await lockChanged(String(to));
   },
   open: async (...args: Parameters<typeof real.open>) => {
-    const handle = await real.open(...args);
     const [path, flags] = args;
     const readOnly = typeof flags === "number" && (flags & WRITES) === 0;
     const name = basename(String(path));
+    if (name === ".writer.lock") {
+      if (firstLockTouch === 0) firstLockTouch = Date.now();
+      if (readOnly) lockReads += 1;
+    }
+    if (
+      stopAt === "winrefused" &&
+      !readOnly &&
+      /^\.writer\.lock\.[0-9a-f]{16}\.tmp$/.test(name) &&
+      Date.now() - firstLockTouch > 4_500
+    ) {
+      await Bun.sleep(600);
+    }
+    const handle = await real.open(...args);
     const stop =
       stopAt === "holder"
         ? name === ".writer.lock"
@@ -180,6 +227,26 @@ async function attempt(exporter: Exporter): Promise<string> {
     return "holding";
   } catch (error) {
     return `refused ${(error as { code?: string }).code ?? "UNKNOWN"}`;
+  }
+}
+
+/** `holding`, or `refused <code> <detailsCode>` and the error message. */
+async function attemptDetailed(
+  exporter: Exporter,
+): Promise<{ result: string; message: string }> {
+  try {
+    await append(exporter);
+    return { result: "holding", message: "" };
+  } catch (error) {
+    const { code, message, details } = error as {
+      code?: string;
+      message?: string;
+      details?: { code?: unknown };
+    };
+    return {
+      result: `refused ${code ?? "UNKNOWN"} ${String(details?.code ?? "none")}`,
+      message: message ?? "",
+    };
   }
 }
 
@@ -261,28 +328,72 @@ if (stopAt === "winretry") {
 
 if (stopAt === "winrefused") {
   const started = Date.now();
-  try {
-    await append(new JsonlWorkflowEventExporter({ directory }));
-    console.log("holding");
-  } catch (error) {
-    const { code, message } = error as { code?: string; message?: string };
-    const elapsed = Date.now() - started;
-    console.log(
-      `refused ${code} ${elapsed} ${lastLockRename - started} ${message}`,
-    );
-  }
+  const { result, message } = await attemptDetailed(
+    new JsonlWorkflowEventExporter({ directory }),
+  );
+  const elapsed = Date.now() - started;
+  console.log(
+    `${result} ${elapsed} ${lastLockRename - firstLockTouch} ${message}`,
+  );
   process.exit(0);
 }
 
 if (stopAt === "eperm") {
   const started = Date.now();
-  try {
-    await append(new JsonlWorkflowEventExporter({ directory }));
-    console.log("holding");
-  } catch (error) {
-    const { code, message } = error as { code?: string; message?: string };
-    console.log(`refused ${code} ${Date.now() - started} ${message}`);
-  }
+  const { result, message } = await attemptDetailed(
+    new JsonlWorkflowEventExporter({ directory }),
+  );
+  console.log(`${result} ${Date.now() - started} ${message}`);
+  process.exit(0);
+}
+
+if (stopAt === "winwait") {
+  let second: Promise<string> | undefined;
+  let readsDuringStop = 0;
+  beforeLockRename = async () => {
+    beforeLockRename = undefined;
+    const before = lockReads;
+    second = attempt(new JsonlWorkflowEventExporter({ directory }));
+    await Bun.sleep(300);
+    readsDuringStop = lockReads - before;
+    return false;
+  };
+  const first = await attempt(new JsonlWorkflowEventExporter({ directory }));
+  console.log(`first ${first}`);
+  console.log(`second ${second === undefined ? "not started" : await second}`);
+  console.log(`lockreads ${readsDuringStop}`);
+  process.exit(0);
+}
+
+if (stopAt === "winblame") {
+  let firstDone: () => void = () => undefined;
+  const firstEnded = new Promise<void>((resolve) => {
+    firstDone = resolve;
+  });
+  let second: Promise<string> | undefined;
+  // The renames of the first exporter are refused until it gives its claim up.
+  let refusing = true;
+  beforeLockRename = async () => {
+    if (refusing) return true;
+    // The rename of the second exporter waits until the first one has failed.
+    await firstEnded;
+    return false;
+  };
+  afterClaimRemoved = async () => {
+    refusing = false;
+    const claimTaken = new Promise<void>((resolve) => {
+      afterClaim = resolve;
+    });
+    second = attempt(new JsonlWorkflowEventExporter({ directory }));
+    await claimTaken;
+    afterClaim = undefined;
+  };
+  const { result, message } = await attemptDetailed(
+    new JsonlWorkflowEventExporter({ directory }),
+  );
+  firstDone();
+  console.log(`first ${result} ${message}`);
+  console.log(`second ${second === undefined ? "not started" : await second}`);
   process.exit(0);
 }
 
