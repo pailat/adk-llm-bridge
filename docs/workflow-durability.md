@@ -208,10 +208,24 @@ with the file-system store fix; this section does not repeat it.
   between that check and the open is not caught.
 - **No FIFOs.** The checks for a FIFO at the path apply only to POSIX.
 - **Open files.** Windows cannot delete or rename a file another process has
-  open. The JSONL exporter keeps no file open between calls, so this only
-  matters when something else holds a file at the moment `prune` deletes it:
-  that call rejects with the file system error and can be repeated. Releasing
-  the writer lock ignores a failed delete, as on POSIX.
+  open. The JSONL exporter keeps no file open between calls, so this matters
+  in two places. When something else holds a file at the moment `prune`
+  deletes it, that call rejects with the file system error and can be
+  repeated. A lock takeover renames its lock over the stale one, and that
+  rename is refused while another process has the lock open. Exporters that
+  wait for a takeover read only its claim file, not the lock, so they do not
+  cause this themselves. When the rename is refused anyway, the claimer tries
+  it again for about 300 ms under its claim, then gives its own claim up
+  (claims that dead claimers left for the stale lock stay while it does) and
+  starts over until the 5 second wait for the lock ends. Once a rename has
+  been refused, no rename is tried after that wait ends. A process that keeps
+  the lock open for the whole wait therefore makes the takeover fail with
+  `WORKFLOW_STORAGE_UNAVAILABLE`, and trying again succeeds once it closes
+  the lock. When the last try ended in a refused rename, the error names its
+  code (for example `(EPERM)`, also in `details.code` and as its `cause`), as
+  it does at once on other systems, so a lock that can never be replaced,
+  such as a read-only file, is told apart from waiting for another exporter.
+  Releasing the writer lock ignores a failed delete, as on POSIX.
 
 ### Known limits of the JSONL exporter lock
 
@@ -220,12 +234,28 @@ with the file-system store fix; this section does not repeat it.
   staging file in the directory. They are harmless and are removed by hand: no
   process deletes a file another process created, because that rule is what
   keeps a crash from leaving two writers.
-- **A paused claimer can remove a new lock.** A process that wins a takeover
-  and is then paused for more than 60 seconds between its last check of the
-  stale lock and the delete can remove a lock a new writer created in the
-  meantime. Deleting a file only if it still holds a given token is not
-  possible with the file system calls Node offers, and the writer notices the
-  loss at its next heartbeat or write and stops.
+- **A paused claimer can replace a new lock.** A process that wins a takeover
+  swaps the stale lock for its own in one rename, so the lock never goes
+  missing and no other process can create one in between. A claimer paused
+  for more than 60 seconds between its last check of the stale lock and the
+  rename can still replace a lock a new writer created in the meantime.
+  Replacing a file only if it still holds a given token is not possible with
+  the file system calls Node offers, and the writer notices the loss at its
+  next heartbeat or write and stops. On Windows the rename fails while another
+  process has the lock open; the claimer then tries again. On other systems a
+  refused rename (a lock that cannot be replaced) fails the takeover at once,
+  with the same error and `details.code` that Windows gives when its wait
+  ends.
+- **A paused writer can release a lock that was taken over.** Closing reads
+  the lock and deletes it if it still holds the writer's token. A writer
+  paused for more than 60 seconds can have its lock replaced by a takeover
+  between that read and the delete, and then deletes the new holder's lock;
+  a third exporter can take the directory while the new holder still writes,
+  until that holder's next heartbeat (at most 10 seconds) stops it.
+- **A lock without a body counts as abandoned after 5 seconds.** A writer that
+  stalls for longer between creating the lock and writing its pid into it
+  can have the lock replaced by a takeover, and both write until its first
+  heartbeat stops it.
 
 ## Checkpoint size
 
