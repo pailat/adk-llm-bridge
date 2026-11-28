@@ -10,6 +10,7 @@ import {
   mkdir,
   open,
   readdir,
+  rename,
   unlink,
 } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -492,17 +493,18 @@ export class JsonlWorkflowEventExporter extends BaseWorkflowEventExporter {
         }
         try {
           const current = await readLockHolder(lockPath);
-          if (
+          const taken =
             current !== undefined &&
             current.token === holder.token &&
             current.pid === holder.pid &&
             !holderIsAlive(current)
-          ) {
-            await unlink(lockPath).catch((error: unknown) => {
-              if (errorCode(error) !== "ENOENT") throw error;
-            });
-          }
-          if (await createExclusive(lockPath, body)) {
+              ? // The stale lock is swapped for this one in a single rename,
+                // never removed first: a missing lock is free for any
+                // exporter to create, so one that tried the directory in
+                // between would take it from the holder of the claim.
+                await replaceExclusive(lockPath, body)
+              : await createExclusive(lockPath, body);
+          if (taken) {
             this.#holdLock(token);
             return;
           }
@@ -1173,6 +1175,26 @@ async function createExclusiveComplete(
     throw error;
   } finally {
     await unlink(staging).catch(() => undefined);
+  }
+}
+
+/**
+ * Replaces the file at `path` with one that holds `body`, in one rename, so
+ * that `path` exists at every moment. `false` when the rename is refused
+ * because another process has the file open (Windows); the caller tries
+ * again.
+ */
+async function replaceExclusive(path: string, body: string): Promise<boolean> {
+  const staging = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+  if (!(await createExclusive(staging, body))) return false;
+  try {
+    await rename(staging, path);
+    return true;
+  } catch (error) {
+    await unlink(staging).catch(() => undefined);
+    const code = errorCode(error);
+    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") return false;
+    throw error;
   }
 }
 

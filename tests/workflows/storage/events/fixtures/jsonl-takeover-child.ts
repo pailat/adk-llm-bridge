@@ -3,7 +3,7 @@
  * takeover of the directory lock until the parent lets it go on, so that the
  * parent can order two takeovers exactly.
  *
- * Usage: `bun jsonl-takeover-child.ts <holder|claim|lock|same> <directory> <executionId>`.
+ * Usage: `bun jsonl-takeover-child.ts <holder|claim|lock|same|gap> <directory> <executionId>`.
  *
  * - `holder`: stops right after it first opens the lock file to read it.
  * - `claim`: stops right after it opens a takeover claim file to read it.
@@ -12,6 +12,10 @@
  * - `same`: two exporters in this process. The first stops like `lock` for
  *   6.5 seconds; the second starts 5.5 seconds into that stop, when the
  *   first one's claim is older than the claim freshness limit. Prints
+ *   `first <result>` and `second <result>`.
+ * - `gap`: two exporters in this process. The first takes over the stale
+ *   lock; right after its takeover removes or replaces that lock, and before
+ *   it goes on, the second tries the directory to the end. Prints
  *   `first <result>` and `second <result>`.
  *
  * At the stop it prints `paused` and waits for a line on stdin. Then it prints
@@ -25,11 +29,13 @@ import { basename } from "node:path";
 
 const [stopAt, directory, executionId] = process.argv.slice(2);
 if (
-  !["holder", "claim", "lock", "same"].includes(stopAt ?? "") ||
+  !["holder", "claim", "lock", "same", "gap"].includes(stopAt ?? "") ||
   !directory ||
   !executionId
 ) {
-  console.error("usage: <holder|claim|lock|same> <directory> <executionId>");
+  console.error(
+    "usage: <holder|claim|lock|same|gap> <directory> <executionId>",
+  );
   process.exit(2);
 }
 
@@ -67,12 +73,29 @@ const real = { ...(await import("node:fs/promises")) };
 const WRITES = constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT;
 let armed = true;
 let claimed = false;
+// Set in `gap` mode: runs once, when a takeover removed or replaced the lock.
+let afterLockChange: (() => Promise<unknown>) | undefined;
+
+async function lockChanged(path: string): Promise<void> {
+  if (!claimed || basename(path) !== ".writer.lock") return;
+  const run = afterLockChange;
+  afterLockChange = undefined;
+  await run?.();
+}
 
 mock.module("node:fs/promises", () => ({
   ...real,
   link: async (from: string, to: string) => {
     await real.link(from, to);
     claimed = true;
+  },
+  unlink: async (path: string) => {
+    await real.unlink(path);
+    await lockChanged(String(path));
+  },
+  rename: async (from: string, to: string) => {
+    await real.rename(from, to);
+    await lockChanged(String(to));
   },
   open: async (...args: Parameters<typeof real.open>) => {
     const handle = await real.open(...args);
@@ -85,7 +108,7 @@ mock.module("node:fs/promises", () => ({
         : stopAt === "claim"
           ? name.startsWith(".writer.lock.takeover-") && !name.endsWith(".tmp")
           : claimed && name === ".writer.lock";
-    if (armed && readOnly && stop) {
+    if (armed && readOnly && stop && stopAt !== "gap") {
       armed = false;
       await pause();
     }
@@ -138,6 +161,18 @@ if (stopAt === "same") {
   const second = attempt(new JsonlWorkflowEventExporter({ directory }));
   console.log(`first ${await first}`);
   console.log(`second ${await second}`);
+  process.exit(0);
+}
+
+if (stopAt === "gap") {
+  let second: Promise<string> | undefined;
+  afterLockChange = async () => {
+    second = attempt(new JsonlWorkflowEventExporter({ directory }));
+    await second;
+  };
+  const first = await attempt(new JsonlWorkflowEventExporter({ directory }));
+  console.log(`first ${first}`);
+  console.log(`second ${second === undefined ? "not started" : await second}`);
   process.exit(0);
 }
 

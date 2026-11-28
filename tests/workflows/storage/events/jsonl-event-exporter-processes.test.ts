@@ -406,6 +406,22 @@ describe("JsonlWorkflowEventExporter across processes", () => {
 
   // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
   test.skipIf(!isBun)(
+    "the exporter that holds the takeover claim gets the lock, even when another tries the directory just after the stale lock goes",
+    async () => {
+      const deadPid = await crashedPid();
+      const directory = await tempDirectory();
+      await seedCrashedTakeover(directory, deadPid, "dead-writer");
+      const both = spawnScript(takeoverChild, "gap", directory, "exec-gap");
+      expect([await both.nextLine(), await both.nextLine()]).toEqual([
+        "first holding",
+        "second refused WORKFLOW_STORAGE_UNAVAILABLE",
+      ]);
+    },
+    60_000,
+  );
+
+  // Skipped under Node: the child replaces `node:fs` with `mock.module` of `bun:test`.
+  test.skipIf(!isBun)(
     "two processes racing after a writer crashed inside the takeover window: exactly one writes, in every round",
     async () => {
       const deadPid = await crashedPid();

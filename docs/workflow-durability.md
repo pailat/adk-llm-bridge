@@ -220,12 +220,15 @@ with the file-system store fix; this section does not repeat it.
   staging file in the directory. They are harmless and are removed by hand: no
   process deletes a file another process created, because that rule is what
   keeps a crash from leaving two writers.
-- **A paused claimer can remove a new lock.** A process that wins a takeover
-  and is then paused for more than 60 seconds between its last check of the
-  stale lock and the delete can remove a lock a new writer created in the
-  meantime. Deleting a file only if it still holds a given token is not
-  possible with the file system calls Node offers, and the writer notices the
-  loss at its next heartbeat or write and stops.
+- **A paused claimer can replace a new lock.** A process that wins a takeover
+  swaps the stale lock for its own in one rename, so the lock never goes
+  missing and no other process can create one in between. A claimer paused
+  for more than 60 seconds between its last check of the stale lock and the
+  rename can still replace a lock a new writer created in the meantime.
+  Replacing a file only if it still holds a given token is not possible with
+  the file system calls Node offers, and the writer notices the loss at its
+  next heartbeat or write and stops. On Windows the rename fails while another
+  process has the lock open; the claimer then tries again.
 
 ## Checkpoint size
 
