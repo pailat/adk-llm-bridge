@@ -579,7 +579,7 @@ describe("the installed SDK version at run time", () => {
     );
   }
 
-  test("allowUncontainedCodexSdk on 0.172.0 still refuses an exec it cannot contain", async () => {
+  test("allowUncontainedCodexSdk still refuses an injected exec it cannot contain", async () => {
     let started = 0;
     const events = await drain(
       new CodexSdkDriver({

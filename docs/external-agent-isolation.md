@@ -2194,8 +2194,9 @@ A new release becomes supported when it is added to the verified list,
 `SUPPORTED_CODEX_SDK_VERSIONS` in `src/agents/driver/codex-sdk-exec.ts`,
 together with the exact peer range. That happens only after the copied
 `CodexExec.run` and the helpers it calls are compared with the new SDK's
-`dist/index.js`, the file hash in the pin test (`tests/agents/driver/codex-sdk-exec.test.ts`) are recorded again, and
-the fault tests (`tests/agents/driver/codex-sdk-epipe.test.ts`) pass on it.
+`dist/index.js`, the file hash in the pin test
+(`tests/agents/driver/codex-sdk-exec.test.ts`) is recorded again, and the
+fault tests (`tests/agents/driver/codex-sdk-epipe.test.ts`) pass on it.
 The agent SDKs are grouped in Dependabot, so a bump arrives as one pull
 request that runs these tests.
 
