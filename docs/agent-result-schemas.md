@@ -236,13 +236,18 @@ of each source. One Aho-Corasick pass
 finds every value at once, so the time is linear in the bytes read, whatever
 the secrets; a source can be passed as chunks, and a value split across
 chunks is still found. Values shorter than `minSecretLength` (8) are not
-searched and are listed by name in `skippedSecrets`. The result holds paths,
-secret names, lines and counts, never a value.
+searched and are listed by name in `skippedSecrets`. Each source path is
+scanned too, since the agent names the files it changes: every finding of
+a source reports its path with each value replaced by `[NAME]` (for
+example `notes/[ACME_API_KEY].txt`), while the baseline is matched against
+the original path. The result holds paths, secret names, lines and counts,
+never a value.
 
 | Code | Severity | When |
 |------|----------|------|
 | `LEAK_SECRET_FOUND` | high | A value appears at a path, secret and line the baseline does not list |
 | `LEAK_SECRET_KNOWN` | low | The same, listed in the baseline (pre-existing, rotation pending) |
+| `LEAK_SECRET_IN_PATH` | high | A value appears in a source's path; the baseline does not apply |
 | `LEAK_SCAN_INCOMPLETE` | high | A source was not read to its end: over `maxSourceBytes` (64 MiB), past `maxTotalBytes` (1 GiB), or its content threw |
 
 `ok` is `false` when a finding is `high` and `failClosed` is on (the

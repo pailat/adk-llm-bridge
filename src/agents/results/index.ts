@@ -15,6 +15,7 @@ export type {
   LeakScanHit,
   LeakScanIncomplete,
   LeakScanInput,
+  LeakScanPathHit,
   LeakScanResult,
   LeakScanSecret,
   LeakScanSource,

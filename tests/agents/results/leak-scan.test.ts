@@ -82,9 +82,9 @@ describe("scanForLeaks: hits", () => {
     });
     expect(
       scan.findings.map((finding) =>
-        finding.code === "LEAK_SCAN_INCOMPLETE"
-          ? finding.code
-          : `${finding.path}:${finding.secret}:${finding.encoding}`,
+        "encoding" in finding
+          ? `${finding.path}:${finding.secret}:${finding.encoding}`
+          : finding.code,
       ),
     ).toEqual(["out.json:ACME_QUOTED:json", "t.log:ACME_GATEWAY_TOKEN:url"]);
     expect(JSON.stringify(scan)).not.toContain(quoted);
@@ -164,16 +164,114 @@ describe("scanForLeaks: hits", () => {
         source("output", "k", KEY),
         source("output", "new", TOKEN),
         source("output", "big", "x".repeat(41)),
+        source("file", `named-${KEY}`, ""),
       ],
     });
     expect(scan.findings.map((finding) => finding.code)).toEqual([
       "LEAK_SECRET_KNOWN",
       "LEAK_SECRET_FOUND",
       "LEAK_SCAN_INCOMPLETE",
+      "LEAK_SECRET_IN_PATH",
     ]);
+    expect<string[]>([...LEAK_SCAN_FINDING_CODES].sort()).toEqual(
+      [
+        "LEAK_SCAN_INCOMPLETE",
+        "LEAK_SECRET_FOUND",
+        "LEAK_SECRET_IN_PATH",
+        "LEAK_SECRET_KNOWN",
+      ].sort(),
+    );
     for (const finding of scan.findings) {
       expect(LEAK_SCAN_FINDING_CODES).toContain(finding.code);
     }
+  });
+});
+
+describe("scanForLeaks: source paths", () => {
+  test("a secret in a file name fails closed, though the content is harmless", () => {
+    const scan = scanForLeaks({
+      secrets: SECRETS,
+      sources: [source("file", `notes/${KEY}.txt`, "harmless\n")],
+    });
+    expect(scan.ok).toBe(false);
+    expect(scan.findings).toEqual([
+      {
+        code: "LEAK_SECRET_IN_PATH",
+        severity: "high",
+        kind: "file",
+        path: "notes/[ACME_API_KEY].txt",
+        secret: "ACME_API_KEY",
+        count: 1,
+      },
+    ]);
+    expect(scan.counts.found).toBe(1);
+    expect(JSON.stringify(scan)).not.toContain(KEY);
+  });
+
+  test("redacts the path of every finding of the source, in any encoding", () => {
+    const url = encodeURIComponent(TOKEN);
+    function* broken(): Generator<string> {
+      yield `${KEY}\n`;
+      throw new Error("EACCES");
+    }
+    const path = `out/${url}/${KEY}-${KEY}.log`;
+    const scan = scanForLeaks({
+      secrets: SECRETS,
+      sources: [source("file", path, broken())],
+    });
+    expect(scan.ok).toBe(false);
+    const redacted =
+      "out/[ACME_GATEWAY_TOKEN]/[ACME_API_KEY]-[ACME_API_KEY].log";
+    expect(
+      scan.findings.map((finding) => `${finding.code}:${finding.path}`),
+    ).toEqual([
+      `LEAK_SECRET_IN_PATH:${redacted}`,
+      `LEAK_SECRET_IN_PATH:${redacted}`,
+      `LEAK_SECRET_FOUND:${redacted}`,
+      `LEAK_SCAN_INCOMPLETE:${redacted}`,
+    ]);
+    expect(scan.findings[0]).toEqual(
+      expect.objectContaining({ secret: "ACME_GATEWAY_TOKEN", count: 1 }),
+    );
+    expect(scan.findings[1]).toEqual(
+      expect.objectContaining({ secret: "ACME_API_KEY", count: 2 }),
+    );
+    const serialized = JSON.stringify(scan);
+    expect(serialized).not.toContain(KEY);
+    expect(serialized).not.toContain(url);
+  });
+
+  test("matches the baseline against the original path, and the path hit still gates", () => {
+    const path = `keys/${KEY}`;
+    const scan = scanForLeaks({
+      secrets: SECRETS,
+      baseline: [{ path, secret: "ACME_API_KEY", line: 1 }],
+      sources: [source("file", path, KEY)],
+    });
+    expect(scan.ok).toBe(false);
+    expect(
+      scan.findings.map((finding) => `${finding.code}:${finding.path}`),
+    ).toEqual([
+      "LEAK_SECRET_IN_PATH:keys/[ACME_API_KEY]",
+      "LEAK_SECRET_KNOWN:keys/[ACME_API_KEY]",
+    ]);
+    expect(scan.counts).toEqual(
+      expect.objectContaining({ found: 1, known: 1 }),
+    );
+  });
+
+  test("merges overlapping values into one placeholder", () => {
+    const scan = scanForLeaks({
+      secrets: [
+        { name: "ACME_A", value: "acme-aaaa-bbbb" },
+        { name: "ACME_B", value: "bbbb-cccc-acme" },
+      ],
+      sources: [source("file", "x/acme-aaaa-bbbb-cccc-acme/y", "")],
+    });
+    expect(scan.findings.map((finding) => finding.path)).toEqual([
+      "x/[ACME_A,ACME_B]/y",
+      "x/[ACME_A,ACME_B]/y",
+    ]);
   });
 });
 

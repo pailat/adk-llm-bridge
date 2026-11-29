@@ -458,6 +458,24 @@ describe("resolveHostCommand", () => {
     ]);
   });
 
+  test.each([
+    ["empty", ""],
+    ["relative", "."],
+    ["relative subdirectory", "worktrees/lane-1"],
+    ["control character", "/srv/acme/lane\u0000-1"],
+  ])("refuses a %s run directory as the cwd", (_label, laneWorktree) => {
+    const result = resolveHostCommand({
+      contract: TEST,
+      pins,
+      params: { path: "a.ts" },
+      dirs: { ...DIRS, laneWorktree },
+      hostEnv,
+    });
+    expect(result.ok ? [] : codes(result.issues)).toEqual([
+      "HOST_COMMAND_CWD_UNAVAILABLE",
+    ]);
+  });
+
   test("every issue code is published", () => {
     expect<string[]>([...HOST_COMMAND_ISSUE_CODES].sort()).toEqual(
       [
@@ -579,6 +597,37 @@ describe("resolveHostCommand: program path", () => {
     });
     expect(result.ok ? [] : codes(result.issues)).toEqual([
       "HOST_COMMAND_PROGRAM_CHANGED",
+    ]);
+  });
+
+  test("hashes a pinned absolute program even without its resolved path", () => {
+    const file = programFile("acme check v1");
+    const absolute = { ...BARE, argv: [file, "--all"] };
+    const program = {
+      version: "acme-check 1",
+      digest: hostProgramDigest(file),
+    };
+    const pins = pinHostCommands([{ contract: absolute, program }]);
+    const run = () =>
+      resolveHostCommand({
+        contract: absolute,
+        program,
+        pins,
+        params: {},
+        dirs: DIRS,
+        hostEnv: {},
+      });
+    const same = run();
+    expect(same.ok ? same.command.argv : same.issues).toEqual([file, "--all"]);
+    writeFileSync(file, "acme check v2");
+    const replaced = run();
+    expect(replaced.ok ? [] : codes(replaced.issues)).toEqual([
+      "HOST_COMMAND_PROGRAM_CHANGED",
+    ]);
+    rmSync(file);
+    const missing = run();
+    expect(missing.ok ? [] : codes(missing.issues)).toEqual([
+      "HOST_COMMAND_PROGRAM_UNRESOLVED",
     ]);
   });
 

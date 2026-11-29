@@ -1,3 +1,5 @@
+import { LeakHitCollector } from "./leak-hits.js";
+
 /** Most secrets one scan takes. */
 const MAX_SECRETS = 256;
 /** Longest secret value one scan takes, in UTF-8 bytes. */
@@ -21,6 +23,9 @@ const NEWLINE = 0x0a;
  *   list.
  * - `LEAK_SECRET_KNOWN` (severity `low`): the same, at a path, secret and
  *   line the baseline lists, a known pre-existing hit (rotation pending).
+ * - `LEAK_SECRET_IN_PATH` (severity `high`): a secret value, raw or in one
+ *   of its encodings, appears in a source's path, such as a changed file
+ *   the agent named after it. The baseline does not apply.
  * - `LEAK_SCAN_INCOMPLETE` (severity `high`): a source was not scanned to
  *   its end: it is over the per-source limit, the total limit was reached,
  *   or reading its content threw. What was not read may hold a secret.
@@ -30,6 +35,7 @@ const NEWLINE = 0x0a;
 export const LEAK_SCAN_FINDING_CODES = Object.freeze([
   "LEAK_SECRET_FOUND",
   "LEAK_SECRET_KNOWN",
+  "LEAK_SECRET_IN_PATH",
   "LEAK_SCAN_INCOMPLETE",
 ] as const);
 
@@ -65,7 +71,10 @@ export type LeakScanEncoding = "raw" | "json" | "url";
 export interface LeakScanSource {
   /** What the source is. */
   readonly kind: LeakScanSourceKind;
-  /** Where it is, as reported in findings, such as a relative path. */
+  /**
+   * Where it is, such as a relative path. It is scanned too: findings
+   * report it with each secret value replaced by `[NAME]`.
+   */
   readonly path: string;
   /**
    * The content: text (scanned as UTF-8), bytes, or chunks of either, read
@@ -94,7 +103,7 @@ export interface LeakScanSecret {
  * @experimental
  */
 export interface LeakScanBaselineEntry {
-  /** The source path, as in {@link LeakScanSource}. */
+  /** The source path, as in {@link LeakScanSource}, not redacted. */
   readonly path: string;
   /** The secret name. */
   readonly secret: string;
@@ -164,7 +173,7 @@ export interface LeakScanHit {
   readonly severity: "high" | "low";
   /** The source kind. */
   readonly kind: LeakScanSourceKind;
-  /** The source path. */
+  /** The source path, redacted. */
   readonly path: string;
   /** The secret's name, never its value. */
   readonly secret: string;
@@ -173,6 +182,26 @@ export interface LeakScanHit {
   /** The 1-based line where the value starts. */
   readonly line: number;
   /** Occurrences on that line in that form. */
+  readonly count: number;
+}
+
+/**
+ * A secret value found in a source's path.
+ *
+ * @experimental
+ */
+export interface LeakScanPathHit {
+  /** Always `LEAK_SECRET_IN_PATH`. */
+  readonly code: "LEAK_SECRET_IN_PATH";
+  /** Always `high`. */
+  readonly severity: "high";
+  /** The source kind. */
+  readonly kind: LeakScanSourceKind;
+  /** The source path, with each secret value replaced by `[NAME]`. */
+  readonly path: string;
+  /** The secret's name, never its value. */
+  readonly secret: string;
+  /** Occurrences of the value in the path, in any form. */
   readonly count: number;
 }
 
@@ -188,7 +217,7 @@ export interface LeakScanIncomplete {
   readonly severity: "high";
   /** The source kind. */
   readonly kind: LeakScanSourceKind;
-  /** The source path. */
+  /** The source path, redacted. */
   readonly path: string;
   /**
    * Why: `source-limit` (over `maxSourceBytes`), `total-limit` (the scan
@@ -204,7 +233,10 @@ export interface LeakScanIncomplete {
  *
  * @experimental
  */
-export type LeakScanFinding = LeakScanHit | LeakScanIncomplete;
+export type LeakScanFinding =
+  | LeakScanHit
+  | LeakScanPathHit
+  | LeakScanIncomplete;
 
 /**
  * Result of {@link scanForLeaks}. It holds paths, names, lines and counts,
@@ -216,8 +248,8 @@ export interface LeakScanResult {
   /** `false` when `failClosed` is on and a finding has severity `high`. */
   readonly ok: boolean;
   /**
-   * The findings, in source order; in a source, in order of each line's
-   * first hit, an incomplete finding last.
+   * The findings, in source order; in a source, its path hits first, then
+   * in order of each line's first hit, an incomplete finding last.
    */
   readonly findings: readonly LeakScanFinding[];
   /** Whether findings were left out past `maxFindings`. */
@@ -230,7 +262,7 @@ export interface LeakScanResult {
     readonly sources: number;
     /** Bytes scanned. */
     readonly bytes: number;
-    /** Occurrences not in the baseline. */
+    /** Occurrences not in the baseline, in contents and paths. */
     readonly found: number;
     /** Occurrences in the baseline. */
     readonly known: number;
@@ -242,6 +274,8 @@ interface Pattern {
   readonly encoding: LeakScanEncoding;
   /** Newlines in all but the last byte, to find the line a match starts on. */
   readonly innerNewlines: number;
+  /** Length in bytes, to find where a match starts. */
+  readonly bytes: number;
 }
 
 /**
@@ -271,8 +305,11 @@ const encoder = new TextEncoder();
  * read is a `LEAK_SCAN_INCOMPLETE` finding, which fails closed like a hit.
  * Hits are grouped by source, secret, encoding and the line where they
  * start. A hit whose path, secret and line are in the baseline is known and
- * does not gate. The result never holds a secret value, so it can be logged
- * and stored; a source path that contains one is the host's to avoid.
+ * does not gate. Each source path is scanned too, since the agent names the
+ * files it changes: a value in it is a `LEAK_SECRET_IN_PATH` finding, which
+ * gates, and every finding of that source reports the path with the value
+ * replaced by `[NAME]`. The result never holds a secret value, so it can
+ * be logged and stored.
  *
  * Run it after the agent step and before the step's gate, over the
  * agent's result and artifacts, its transcripts, and the files the step
@@ -346,7 +383,22 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
 
   for (const source of input.sources) {
     sources += 1;
-    const hits = new Map<string, MutableHit>();
+    // The agent names changed files, so a path can hold a secret: it is
+    // a gating finding, and every finding reports the redacted path.
+    const named = redactPath(automaton, source.path);
+    const path = named.path;
+    for (const [secret, count] of named.secrets) {
+      found += count;
+      push({
+        code: "LEAK_SECRET_IN_PATH",
+        severity: "high",
+        kind: source.kind,
+        path,
+        secret,
+        count,
+      });
+    }
+    const hits = new LeakHitCollector<Pattern>(maxFindings);
     let state = 0;
     let line = 1;
     let sourceBytes = 0;
@@ -365,29 +417,14 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
         for (const id of automaton.outputs[state] as readonly number[]) {
           const pattern = automaton.patterns[id] as Pattern;
           const start = line - pattern.innerNewlines;
-          const key = `${id}\u0000${start}`;
-          const hit = hits.get(key);
-          if (hit !== undefined) {
-            hit.count += 1;
-            if (hit.known) knownHits += 1;
-            else found += 1;
-            continue;
-          }
-          const isKnown = known.has(
-            baselineKey(source.path, pattern.secret, start),
+          // The baseline lists the original path, not the redacted one.
+          const isKnown = hits.add(id, pattern, start, () =>
+            known.has(baselineKey(source.path, pattern.secret, start)),
           );
           if (isKnown) knownHits += 1;
           else {
             found += 1;
             gating = true;
-          }
-          // At most maxFindings hits are kept per source, so memory stays
-          // bounded whatever the input; the counts and the gate still cover
-          // the ones left out.
-          if (hits.size < maxFindings) {
-            hits.set(key, { pattern, line: start, count: 1, known: isKnown });
-          } else {
-            findingsTruncated = true;
           }
         }
         if (byte === NEWLINE) line += 1;
@@ -407,13 +444,14 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
         stopped = "unreadable";
       }
     }
+    if (hits.truncated) findingsTruncated = true;
     for (const hit of hits.values()) {
       const isKnown = hit.known;
       push({
         code: isKnown ? "LEAK_SECRET_KNOWN" : "LEAK_SECRET_FOUND",
         severity: isKnown ? "low" : "high",
         kind: source.kind,
-        path: source.path,
+        path,
         secret: hit.pattern.secret,
         encoding: hit.pattern.encoding,
         line: hit.line,
@@ -425,7 +463,7 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
         code: "LEAK_SCAN_INCOMPLETE",
         severity: "high",
         kind: source.kind,
-        path: source.path,
+        path,
         reason: stopped,
         scannedBytes: sourceBytes,
       });
@@ -441,11 +479,54 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
   };
 }
 
-interface MutableHit {
-  readonly pattern: Pattern;
-  readonly line: number;
-  readonly known: boolean;
-  count: number;
+/**
+ * The path with each secret value in it, in any form, replaced by
+ * `[NAME]` (overlapping values share one `[NAME,OTHER]`), and the
+ * occurrences per secret name. A path with no value is returned as is.
+ */
+function redactPath(
+  automaton: Automaton,
+  path: string,
+): { path: string; secrets: Map<string, number> } {
+  const secrets = new Map<string, number>();
+  const bytes = encoder.encode(path);
+  const matches: { start: number; end: number; secret: string }[] = [];
+  let state = 0;
+  for (let index = 0; index < bytes.length; index++) {
+    state = step(automaton, state, bytes[index] as number);
+    for (const id of automaton.outputs[state] as readonly number[]) {
+      const pattern = automaton.patterns[id] as Pattern;
+      matches.push({
+        start: index + 1 - pattern.bytes,
+        end: index + 1,
+        secret: pattern.secret,
+      });
+      secrets.set(pattern.secret, (secrets.get(pattern.secret) ?? 0) + 1);
+    }
+  }
+  if (matches.length === 0) return { path, secrets };
+  matches.sort((a, b) => a.start - b.start || b.end - a.end);
+  const decoder = new TextDecoder();
+  let redacted = "";
+  let cursor = 0;
+  let index = 0;
+  while (index < matches.length) {
+    const first = matches[index] as (typeof matches)[number];
+    let end = first.end;
+    const names = new Set<string>();
+    while (index < matches.length) {
+      const match = matches[index] as (typeof matches)[number];
+      if (match.start >= end && names.size > 0) break;
+      names.add(match.secret);
+      end = Math.max(end, match.end);
+      index += 1;
+    }
+    redacted += decoder.decode(bytes.subarray(cursor, first.start));
+    redacted += `[${[...names].sort().join(",")}]`;
+    cursor = end;
+  }
+  redacted += decoder.decode(bytes.subarray(cursor));
+  return { path: redacted, secrets };
 }
 
 function limit(
@@ -543,6 +624,7 @@ function buildAutomaton(
         secret: name,
         encoding,
         innerNewlines,
+        bytes: bytes.length,
       });
       encoded.push(bytes);
     }

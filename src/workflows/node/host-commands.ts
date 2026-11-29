@@ -125,7 +125,8 @@ export interface HostCommandContract {
  *   required one is absent, or a value has the wrong type, is outside the
  *   enum, range or format, starts with `-` or holds a control character.
  * - `HOST_COMMAND_CWD_UNAVAILABLE`: the run has no directory for the cwd,
- *   such as `lane-worktree` with no lane.
+ *   such as `lane-worktree` with no lane, or the directory is empty,
+ *   relative or holds a control character.
  * - `HOST_COMMAND_PINS_INVALID`: a stored pin set is not one.
  * - `HOST_COMMAND_UNPINNED`: the run did not pin the command.
  * - `HOST_COMMAND_REMOVED`: the run pinned a command the host no longer has.
@@ -133,10 +134,11 @@ export interface HostCommandContract {
  * - `HOST_COMMAND_PIN_CHANGED`: its contract digest changed.
  * - `HOST_COMMAND_PROGRAM_CHANGED`: its program's version or digest
  *   changed, or one side has a program record and the other not, or the
- *   file at the resolved program path no longer has the pinned digest.
+ *   file at the resolved program path, or at an absolute `argv[0]`, no
+ *   longer has the pinned digest.
  * - `HOST_COMMAND_PROGRAM_UNRESOLVED`: the resolved program path is
  *   missing for a pinned program run by bare name, is not absolute, is not
- *   the contract's program, or cannot be read.
+ *   the contract's program, or the pinned program file cannot be read.
  *
  * @experimental
  */
@@ -492,12 +494,14 @@ export function checkHostCommandPins(
  * unknown params, missing required ones, wrong types, values outside the
  * enum, range or format, and strings with a leading `-` or a control
  * character are refused; defaults are filled. Each `{slot}` is replaced in
- * its own element. The cwd is the run's directory for the symbolic cwd.
- * The env holds only the contract's env names that the host env has, so
- * the child does not look a bare program up on the host's `PATH`: pass
- * `programPath`, which becomes `argv[0]` and whose digest is checked
- * against the pinned program record. A param set to `undefined` is
- * absent. No issue message holds a param value.
+ * its own element. The cwd is the run's directory for the symbolic cwd,
+ * which must be absolute. The env holds only the contract's env names that
+ * the host env has, so the child does not look a bare program up on the
+ * host's `PATH`: pass `programPath`, which becomes `argv[0]` and whose
+ * digest is checked against the pinned program record. An absolute
+ * `argv[0]` with a pinned program record is hashed even without
+ * `programPath`. A param set to `undefined` is absent. No issue message
+ * holds a param value.
  *
  * @param input - The contract, the run's pins, the params, the run's
  * directories and the host env.
@@ -1057,8 +1061,9 @@ function pinDrift(
 
 /**
  * The program to spawn: the host's resolved path when given, checked
- * against `argv[0]` and, when the run pinned a program record, against its
- * digest; otherwise `argv[0]` itself.
+ * against `argv[0]`; otherwise `argv[0]` itself. When the run pinned a
+ * program record, the file at that path (an absolute `argv[0]` counts) is
+ * hashed against its digest.
  */
 function programOf(
   contract: HostCommandContract,
@@ -1072,31 +1077,38 @@ function programOf(
     path: "programPath",
     message,
   });
+  let path: string;
   if (programPath === undefined) {
-    if (pin.program !== undefined && !isAbsolute(literal)) {
+    if (pin.program === undefined) return literal;
+    if (!isAbsolute(literal)) {
       return unresolved(
         `${contract.id} pins a program run by bare name; pass the path the host resolved`,
       );
     }
-    return literal;
-  }
-  if (
-    typeof programPath !== "string" ||
-    !isAbsolute(programPath) ||
-    hasControlCharacter(programPath)
-  ) {
-    return unresolved("the program path must be absolute");
-  }
-  const matches = isAbsolute(literal)
-    ? programPath === literal
-    : basename(programPath) === literal;
-  if (!matches) {
-    return unresolved(`the program path is not the program of ${contract.id}`);
+    // The path is known, so the file is hashed against the pin.
+    path = literal;
+  } else {
+    if (
+      typeof programPath !== "string" ||
+      !isAbsolute(programPath) ||
+      hasControlCharacter(programPath)
+    ) {
+      return unresolved("the program path must be absolute");
+    }
+    const matches = isAbsolute(literal)
+      ? programPath === literal
+      : basename(programPath) === literal;
+    if (!matches) {
+      return unresolved(
+        `the program path is not the program of ${contract.id}`,
+      );
+    }
+    path = programPath;
   }
   if (pin.program !== undefined) {
     let digest: string;
     try {
-      digest = hostProgramDigest(programPath);
+      digest = hostProgramDigest(path);
     } catch {
       return unresolved(`the program of ${contract.id} cannot be read`);
     }
@@ -1109,16 +1121,23 @@ function programOf(
       };
     }
   }
-  return programPath;
+  return path;
 }
 
+/**
+ * The run's directory for the symbolic cwd, or `undefined` when it is
+ * missing, empty, relative or holds a control character: a relative cwd
+ * would resolve against the host process's directory, not the run's.
+ */
 function cwdOf(cwd: HostCommandCwd, dirs: HostCommandDirs): string | undefined {
-  switch (cwd) {
-    case "project-root":
-      return dirs.projectRoot;
-    case "lane-worktree":
-      return dirs.laneWorktree;
-    case "run-dir":
-      return dirs.runDir;
+  const dir =
+    cwd === "project-root"
+      ? dirs.projectRoot
+      : cwd === "lane-worktree"
+        ? dirs.laneWorktree
+        : dirs.runDir;
+  if (typeof dir !== "string" || !isAbsolute(dir) || hasControlCharacter(dir)) {
+    return undefined;
   }
+  return dir;
 }

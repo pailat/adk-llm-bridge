@@ -101,7 +101,11 @@ name must be the bare `argv[0]` (or it must equal an absolute one), it
 becomes `argv[0]` of the command, and when the run pinned a program record
 its file digest is checked against the pin, so the binary spawned is the
 binary pinned. `programPath` is required when the run pinned a program
-record for a bare `argv[0]`.
+record for a bare `argv[0]`. For an absolute `argv[0]` with a pinned
+program record, the file at `argv[0]` is hashed even when `programPath` is
+omitted. The run's directory for the cwd must be absolute: an empty or
+relative one is refused, since it would resolve against the host process's
+directory.
 
 | Code | When |
 |------|------|
@@ -109,14 +113,14 @@ record for a bare `argv[0]`.
 | `HOST_COMMAND_PARAM_UNKNOWN` | A request param the contract does not declare |
 | `HOST_COMMAND_PARAM_MISSING` | A required param is absent |
 | `HOST_COMMAND_PARAM_INVALID` | A value of the wrong type, outside its enum, range or format, with a leading `-` or a control character |
-| `HOST_COMMAND_CWD_UNAVAILABLE` | The run has no directory for the cwd, such as no lane |
+| `HOST_COMMAND_CWD_UNAVAILABLE` | The run has no directory for the cwd, such as no lane, or it is empty, relative or holds a control character |
 | `HOST_COMMAND_PINS_INVALID` | The stored pins are not a pin set |
 | `HOST_COMMAND_UNPINNED` | The run did not pin the command |
 | `HOST_COMMAND_REMOVED` | The run pinned a command the host no longer has |
 | `HOST_COMMAND_VERSION_CHANGED` | The contract version changed |
 | `HOST_COMMAND_PIN_CHANGED` | The contract digest changed |
-| `HOST_COMMAND_PROGRAM_CHANGED` | The program's version or digest changed, only one side has a program record, or the file at `programPath` no longer has the pinned digest |
-| `HOST_COMMAND_PROGRAM_UNRESOLVED` | `programPath` is missing for a pinned bare program, not absolute, not the contract's program, or unreadable |
+| `HOST_COMMAND_PROGRAM_CHANGED` | The program's version or digest changed, only one side has a program record, or the file at `programPath` (or an absolute `argv[0]`) no longer has the pinned digest |
+| `HOST_COMMAND_PROGRAM_UNRESOLVED` | `programPath` is missing for a pinned bare program, not absolute, not the contract's program, or the pinned program file is unreadable |
 
 The values of `envNames` are the secrets to give
 [`scanForLeaks`](agent-result-schemas.md#post-run-leak-scan) after the step.
