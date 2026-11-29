@@ -341,11 +341,22 @@ interface ActiveExecution {
  * Feed it every {@link WorkflowEvent} of the executions it watches with
  * {@link OwnerNotificationHook.observe}: a `step_waiting` sends a `need`
  * notice (once per step attempt and call ids in this hook, so a replayed
- * event is not sent twice), a `workflow_completed` a
- * `settled` notice. Call {@link OwnerNotificationHook.checkStalled} on a
- * timer: an execution with no event for `stallAfterMs` that has neither
- * ended nor paused waiting gets a `stalled` notice, at most one per
- * `stallWindowMs`.
+ * event is not sent twice). A `workflow_completed` (a run that completed)
+ * sends a `settled` notice with status `completed`, and an `error` (a run
+ * that failed or was aborted; the runtime emits no `workflow_completed`
+ * then) one with status `cancelled` for the code `WORKFLOW_ABORTED`, else
+ * `failed`; the error message is never sent. A nested workflow forwards its
+ * events under its parent's execution id, so the first workflow seen for an
+ * execution is its root: the end (`workflow_completed`, `error`,
+ * `workflow_waiting`) of another workflow under that id is only activity,
+ * and the root's end alone settles the execution. Feed each turn's events
+ * from its start, so the root is seen first. Call
+ * {@link OwnerNotificationHook.checkStalled} on a timer: an execution with
+ * no event for `stallAfterMs` that has neither ended nor paused waiting
+ * gets a `stalled` notice, at most one per `stallWindowMs`, a pause and
+ * resume included. A check skips an execution that ended or had an event
+ * while it was sending an earlier notice, and one that an overlapping check
+ * is already reporting.
  *
  * Off by default: with no notifier, or no owner, nothing is sent. A failed
  * notice is reported in the result and to `onError`, never thrown, so it
@@ -407,6 +418,16 @@ export class OwnerNotificationHook {
       workflowVersion: event.workflowVersion,
       at,
     };
+    const ending =
+      event.type === "workflow_completed" ||
+      event.type === "error" ||
+      event.type === "workflow_waiting";
+    if (ending && this.#isNested(event)) {
+      // A nested workflow runs under its parent's execution id: its end is
+      // activity of the parent, which has not ended.
+      this.#touch(event, at);
+      return undefined;
+    }
     switch (event.type) {
       case "workflow_completed": {
         this.#forget(event.executionId);
@@ -414,14 +435,26 @@ export class OwnerNotificationHook {
         if (status === "waiting") return undefined;
         return this.#send({ ...common, kind: "settled", status });
       }
+      case "error": {
+        // A failed or aborted run ends with this event, not with a
+        // workflow_completed. The error message can hold secrets: only its
+        // code decides the status.
+        this.#forget(event.executionId);
+        const status =
+          event.error?.code === "WORKFLOW_ABORTED" ? "cancelled" : "failed";
+        return this.#send({ ...common, kind: "settled", status });
+      }
       case "workflow_waiting":
         // Paused for a person, not stalled: the step_waiting already asked.
-        this.#forget(event.executionId);
+        // The stall window is kept, so a quick resume gets no second notice
+        // inside it.
+        this.#active.delete(event.executionId);
         return undefined;
       case "step_waiting": {
         this.#touch(event, at);
         const key = [
           event.executionId,
+          event.workflowId,
           event.stepId,
           event.attempt,
           ...event.functionCallIds,
@@ -462,10 +495,16 @@ export class OwnerNotificationHook {
   async checkStalled(now = this.#now()): Promise<OwnerNotificationResult[]> {
     const results: OwnerNotificationResult[] = [];
     for (const [executionId, execution] of [...this.#active]) {
+      // Settled, paused or active again since the snapshot (while an
+      // earlier notice of this check was being sent): not stalled.
+      if (this.#active.get(executionId) !== execution) continue;
       const idleMs = now - execution.lastEventAt;
       if (!(idleMs >= this.#stallAfterMs)) continue;
       const last = this.#lastStallNotice.get(executionId);
       if (last !== undefined && now - last < this.#stallWindowMs) continue;
+      // Reserved before the send, so a check that overlaps it skips this
+      // execution.
+      const reservation = this.#reserveStallWindow(executionId, now);
       const result = await this.#send({
         kind: "stalled",
         owner: this.#owner ?? "",
@@ -475,12 +514,36 @@ export class OwnerNotificationHook {
         at: now,
         idleMs,
       });
-      // A failed notice is tried again on the next check.
-      if (result.status !== "failed")
-        this.#lastStallNotice.set(executionId, now);
+      // A failed notice is tried again on the next check, unless the
+      // execution was forgotten or reserved again meanwhile.
+      if (
+        result.status === "failed" &&
+        this.#lastStallNotice.get(executionId) === reservation.at
+      ) {
+        if (reservation.previous === undefined) {
+          this.#lastStallNotice.delete(executionId);
+        } else {
+          this.#lastStallNotice.set(executionId, reservation.previous);
+        }
+      }
       results.push(result);
     }
     return results;
+  }
+
+  #reserveStallWindow(
+    executionId: string,
+    at: number,
+  ): { at: number; previous: number | undefined } {
+    const previous = this.#lastStallNotice.get(executionId);
+    // Newest last, so the bound drops the oldest windows first.
+    this.#lastStallNotice.delete(executionId);
+    this.#lastStallNotice.set(executionId, at);
+    while (this.#lastStallNotice.size > MAX_TRACKED) {
+      const oldest = this.#lastStallNotice.keys().next().value as string;
+      this.#lastStallNotice.delete(oldest);
+    }
+    return { at, previous };
   }
 
   async #send(notice: OwnerNotice): Promise<OwnerNotificationResult> {
@@ -508,12 +571,20 @@ export class OwnerNotificationHook {
     }
   }
 
+  /** An event of a workflow other than the execution's root (the first one seen). */
+  #isNested(event: WorkflowEvent): boolean {
+    const active = this.#active.get(event.executionId);
+    return active !== undefined && active.workflowId !== event.workflowId;
+  }
+
   #touch(event: WorkflowEvent, at: number): void {
     const active = this.#active.get(event.executionId);
     this.#active.delete(event.executionId);
     this.#active.set(event.executionId, {
-      workflowId: event.workflowId,
-      workflowVersion: event.workflowVersion,
+      // The root workflow: nested workflows forward their events under the
+      // same execution id.
+      workflowId: active?.workflowId ?? event.workflowId,
+      workflowVersion: active?.workflowVersion ?? event.workflowVersion,
       lastEventAt: Math.max(at, active?.lastEventAt ?? at),
     });
     while (this.#active.size > MAX_TRACKED) {

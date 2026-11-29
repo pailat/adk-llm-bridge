@@ -2,6 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  BaseAgent,
+  createEvent,
+  InvocationContext,
+  PluginManager,
+} from "@google/adk";
+import { defineWorkflow } from "../../../src/workflows/definition.js";
 import type { WorkflowEvent } from "../../../src/workflows/events.js";
 import * as workflows from "../../../src/workflows/index.js";
 import {
@@ -11,6 +18,7 @@ import {
   type OwnerNotifier,
   OwnerNotifierError,
 } from "../../../src/workflows/notify/owner-notifier.js";
+import { WorkflowAgent } from "../../../src/workflows/workflow-agent.js";
 
 const base = {
   workflowId: "acme-flow",
@@ -109,16 +117,16 @@ describe("OwnerNotificationHook", () => {
     ]);
   });
 
-  test("a settled run is a settled notice", async () => {
+  test("a completed run is a settled notice", async () => {
     const notifier = recorder();
     const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });
-    await hook.observe(completed(20, "failed"));
+    await hook.observe(completed(20));
     expect(notifier.notices).toEqual([
       {
         kind: "settled",
         owner: "acme-owner",
         ...base,
-        status: "failed",
+        status: "completed",
         at: 20,
       },
     ]);
@@ -360,6 +368,405 @@ describe("createOwnerNotifier", () => {
     expect(() => createOwnerNotifier({ kind: "command", command: "" })).toThrow(
       OwnerNotifierError,
     );
+  });
+});
+
+/** A step agent that waits until its run is aborted. */
+class HangingAgent extends BaseAgent {
+  readonly started = Promise.withResolvers<void>();
+
+  constructor(name: string) {
+    super({ name });
+  }
+
+  protected async *runAsyncImpl(context: InvocationContext) {
+    this.started.resolve();
+    await new Promise((_, reject) => {
+      const signal = context.abortSignal;
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+    });
+    yield createEvent({
+      invocationId: context.invocationId,
+      author: this.name,
+      content: { role: "model", parts: [{ text: "never" }] },
+    });
+  }
+
+  protected async *runLiveImpl() {}
+}
+
+/** The workflow events of one real run; a failed run's error is swallowed. */
+async function runEvents(
+  agent: BaseAgent,
+  signal?: AbortSignal,
+): Promise<WorkflowEvent[]> {
+  const context = new InvocationContext({
+    pluginManager: new PluginManager(),
+    invocationId: "inv-acme",
+    branch: "root",
+    agent,
+    userContent: { role: "user", parts: [{ text: "task" }] },
+    session: {
+      id: "s-acme",
+      appName: "acme",
+      userId: "user",
+      state: {},
+      events: [],
+      lastUpdateTime: 1,
+    },
+    ...(signal ? { abortSignal: signal } : {}),
+  });
+  const events: WorkflowEvent[] = [];
+  try {
+    for await (const event of agent.runAsync(context)) {
+      const workflowEvent = event.customMetadata?.workflowEvent;
+      if (workflowEvent) events.push(workflowEvent as WorkflowEvent);
+    }
+  } catch {
+    // The run failed; its error event was already yielded.
+  }
+  return events;
+}
+
+async function observeAll(
+  hook: OwnerNotificationHook,
+  events: readonly WorkflowEvent[],
+): Promise<void> {
+  for (const event of events) await hook.observe(event);
+}
+
+describe("OwnerNotificationHook with real runs", () => {
+  test("a failed run is settled as failed, without its message", async () => {
+    const events = await runEvents(
+      new WorkflowAgent({
+        name: "acme_flow",
+        definition: defineWorkflow({
+          id: "acme-failing",
+          version: "1",
+          handler: async () => {
+            throw new Error("secret token sk-acme in the message");
+          },
+        }),
+      }),
+    );
+    expect(events.map((event) => event.type)).toContain("error");
+    let now = 0;
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({
+      notifier,
+      owner: "acme-owner",
+      stallAfterMs: 10,
+      now: () => now,
+    });
+    await observeAll(hook, events);
+    expect(notifier.notices).toHaveLength(1);
+    expect(notifier.notices[0]).toMatchObject({
+      kind: "settled",
+      status: "failed",
+      workflowId: "acme-failing",
+    });
+    expect(JSON.stringify(notifier.notices)).not.toContain("sk-acme");
+    // Settled, so never stalled.
+    now = Number.MAX_SAFE_INTEGER;
+    expect(await hook.checkStalled()).toEqual([]);
+  });
+
+  test("an aborted run is settled as cancelled", async () => {
+    const hanging = new HangingAgent("acme_hanging");
+    const controller = new AbortController();
+    const run = runEvents(
+      new WorkflowAgent({
+        name: "acme_flow",
+        definition: defineWorkflow({
+          id: "acme-aborted",
+          version: "1",
+          handler: async (ctx) =>
+            (
+              await ctx.run({
+                id: "hang",
+                agentName: "acme_hanging",
+                input: "x",
+              })
+            ).output,
+        }),
+        subAgents: [hanging],
+      }),
+      controller.signal,
+    );
+    await hanging.started.promise;
+    controller.abort("stopped by the owner");
+    const events = await run;
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });
+    await observeAll(hook, events);
+    expect(
+      notifier.notices.map((n) => [n.kind, "status" in n && n.status]),
+    ).toEqual([["settled", "cancelled"]]);
+  });
+
+  test("a nested workflow's end does not settle its parent", async () => {
+    const nested = new WorkflowAgent({
+      name: "acme_nested",
+      definition: defineWorkflow({
+        id: "acme-nested",
+        version: "1",
+        handler: async () => "inner done",
+      }),
+    });
+    const hanging = new HangingAgent("acme_hanging");
+    const controller = new AbortController();
+    let now = 0;
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({
+      notifier,
+      owner: "acme-owner",
+      stallAfterMs: 10,
+      now: () => now,
+    });
+    const run = runEvents(
+      new WorkflowAgent({
+        name: "acme_flow",
+        definition: defineWorkflow({
+          id: "acme-parent",
+          version: "1",
+          handler: async (ctx) => {
+            await ctx.run({
+              id: "inner",
+              agentName: "acme_nested",
+              input: "x",
+            });
+            return (
+              await ctx.run({
+                id: "hang",
+                agentName: "acme_hanging",
+                input: "x",
+              })
+            ).output;
+          },
+        }),
+        subAgents: [nested, hanging],
+      }),
+      controller.signal,
+    );
+    await hanging.started.promise;
+    controller.abort("stopped by the owner");
+    const events = await run;
+    const nestedEnd = events.findIndex(
+      (event) =>
+        event.type === "workflow_completed" &&
+        event.workflowId === "acme-nested",
+    );
+    expect(nestedEnd).toBeGreaterThan(0);
+    // Up to the nested workflow's end, the parent is still running.
+    await observeAll(hook, events.slice(0, nestedEnd + 1));
+    expect(notifier.notices).toEqual([]);
+    now = Number.MAX_SAFE_INTEGER;
+    expect(
+      (await hook.checkStalled()).map((r) => [r.kind, r.executionId]),
+    ).toEqual([["stalled", events[0]?.executionId]]);
+    expect(notifier.notices[0]?.workflowId).toBe("acme-parent");
+    await observeAll(hook, events.slice(nestedEnd + 1));
+    expect(notifier.notices.at(-1)).toMatchObject({
+      kind: "settled",
+      status: "cancelled",
+      workflowId: "acme-parent",
+    });
+  });
+
+  test("a failed nested workflow settles only its parent's execution", async () => {
+    const nested = new WorkflowAgent({
+      name: "acme_nested",
+      definition: defineWorkflow({
+        id: "acme-nested",
+        version: "1",
+        handler: async () => {
+          throw new Error("nested failure");
+        },
+      }),
+    });
+    const events = await runEvents(
+      new WorkflowAgent({
+        name: "acme_flow",
+        definition: defineWorkflow({
+          id: "acme-parent",
+          version: "1",
+          handler: async (ctx) =>
+            (
+              await ctx.run({
+                id: "inner",
+                agentName: "acme_nested",
+                input: "x",
+              })
+            ).output,
+        }),
+        subAgents: [nested],
+      }),
+    );
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });
+    await observeAll(hook, events);
+    const settled = notifier.notices.map((notice) => [
+      notice.workflowId,
+      "status" in notice ? notice.status : undefined,
+    ]);
+    // The nested run shares the parent's execution id: one notice, the
+    // parent's.
+    expect(settled).toEqual([["acme-parent", "failed"]]);
+  });
+});
+
+/** A notifier whose sends finish only when the test says so. */
+function deferredNotifier() {
+  const pending: Array<{
+    notice: OwnerNotice;
+    done: ReturnType<typeof Promise.withResolvers<void>>;
+  }> = [];
+  return {
+    pending,
+    notifier: {
+      notify(notice: OwnerNotice) {
+        const done = Promise.withResolvers<void>();
+        pending.push({ notice, done });
+        return done.promise;
+      },
+    } satisfies OwnerNotifier,
+  };
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+}
+
+describe("OwnerNotificationHook stall checks under slow sends", () => {
+  function stallHook(notifier: OwnerNotifier, now: () => number) {
+    return new OwnerNotificationHook({
+      notifier,
+      owner: "acme-owner",
+      stallAfterMs: 100,
+      stallWindowMs: 1000,
+      now,
+    });
+  }
+
+  test("an overlapping check sends no second notice in the window", async () => {
+    let now = 0;
+    const { notifier, pending } = deferredNotifier();
+    const hook = stallHook(notifier, () => now);
+    await hook.observe(started(0));
+    now = 150;
+    const first = hook.checkStalled();
+    await settle();
+    expect(pending).toHaveLength(1);
+    now = 160;
+    expect(await hook.checkStalled()).toEqual([]);
+    pending[0]?.done.resolve();
+    expect((await first).map((r) => r.status)).toEqual(["sent"]);
+    expect(pending).toHaveLength(1);
+  });
+
+  test("a failed send frees the window again", async () => {
+    let now = 0;
+    const { notifier, pending } = deferredNotifier();
+    const hook = stallHook(notifier, () => now);
+    await hook.observe(started(0));
+    now = 150;
+    const first = hook.checkStalled();
+    await settle();
+    pending[0]?.done.reject(new Error("down"));
+    expect((await first).map((r) => r.status)).toEqual(["failed"]);
+    now = 160;
+    const second = hook.checkStalled();
+    await settle();
+    expect(pending).toHaveLength(2);
+    pending[1]?.done.resolve();
+    expect((await second).map((r) => r.status)).toEqual(["sent"]);
+  });
+
+  test("an execution that settles or wakes during a send is not reported", async () => {
+    let now = 0;
+    const { notifier, pending } = deferredNotifier();
+    const hook = stallHook(notifier, () => now);
+    await hook.observe(started(0, "acme-exec-a"));
+    await hook.observe(started(0, "acme-exec-b"));
+    await hook.observe(started(0, "acme-exec-c"));
+    now = 150;
+    const check = hook.checkStalled();
+    await settle();
+    expect(pending.map((p) => p.notice.executionId)).toEqual(["acme-exec-a"]);
+    // While a's notice is in flight, b completes and c has new activity.
+    const settledB = hook.observe({
+      ...completed(150),
+      executionId: "acme-exec-b",
+    });
+    await settle();
+    await hook.observe(started(150, "acme-exec-c"));
+    pending[0]?.done.resolve();
+    // b's settled notice was queued on the deferred notifier too.
+    await settle();
+    for (const entry of pending.slice(1)) entry.done.resolve();
+    await settledB;
+    const results = await check;
+    expect(results.map((r) => r.executionId)).toEqual(["acme-exec-a"]);
+    expect(
+      pending
+        .filter((p) => p.notice.kind === "stalled")
+        .map((p) => p.notice.executionId),
+    ).toEqual(["acme-exec-a"]);
+  });
+
+  test("a stall notice for an execution forgotten during the send is not kept", async () => {
+    let now = 0;
+    const { notifier, pending } = deferredNotifier();
+    const hook = stallHook(notifier, () => now);
+    await hook.observe(started(0));
+    now = 150;
+    const check = hook.checkStalled();
+    await settle();
+    const done = hook.observe(completed(150));
+    await settle();
+    for (const entry of pending) entry.done.resolve();
+    await done;
+    await check;
+    // A new run under the same id is stalled again at once: no window left
+    // over from the forgotten one.
+    await hook.observe(started(200));
+    now = 400;
+    const again = hook.checkStalled();
+    await settle();
+    for (const entry of pending) entry.done.resolve();
+    expect((await again).map((r) => r.status)).toEqual(["sent"]);
+  });
+
+  test("a pause and resume keeps the stall window", async () => {
+    let now = 0;
+    const notifier = recorder();
+    const hook = stallHook(notifier, () => now);
+    await hook.observe(started(0));
+    now = 150;
+    expect((await hook.checkStalled()).map((r) => r.status)).toEqual(["sent"]);
+    await hook.observe({
+      ...base,
+      type: "workflow_waiting",
+      timestamp: 160,
+      stepIds: ["review"],
+      summary: {
+        ...base,
+        status: "waiting",
+        steps: 1,
+        replayedSteps: 0,
+        startedAt: 0,
+        completedAt: 160,
+      },
+    });
+    // Resumed at once, then quiet again inside the window.
+    await hook.observe(started(170));
+    now = 400;
+    expect(await hook.checkStalled()).toEqual([]);
+    now = 1200;
+    expect((await hook.checkStalled()).map((r) => r.status)).toEqual(["sent"]);
   });
 });
 

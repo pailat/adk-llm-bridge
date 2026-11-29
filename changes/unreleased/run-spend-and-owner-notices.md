@@ -7,7 +7,15 @@
   session the driver had no baseline for) adds only what the session cost
   since its last recorded session total, which the store keeps. With no
   earlier session total, or one that went down, the whole total counts: the
-  ledger may count too much, never too little. The budget fails closed:
+  ledger may count too much, never too little. Delegated sub-agents count
+  too: `runExternalAgentOnce` now reports `usage.delegated` (each
+  sub-agent run's cost, scope and session id) and `usage.costUnknown`
+  (the agent or a sub-agent ran without a usable cost), and the ledger adds
+  each delegated cost in its own scope or closes the budget. A run that
+  `ClaudeAgentSdkDriver` refused with `CLAUDE_MAX_BUDGET_INVALID` before it
+  started counts as 0, so raising the limit reopens the budget. Nothing is
+  reserved: Claude runs started in parallel each get the whole remaining
+  budget. The budget fails closed:
   `RunSpendLedger.open` refuses a budget that is missing, `0`, negative or
   not finite (`SPEND_BUDGET_INVALID`), a store that fails to load
   (`SPEND_STORE_UNAVAILABLE`) and a malformed stored state
@@ -21,10 +29,15 @@
   `InMemoryRunSpendStore` keeps it in memory.
 - **`OwnerNotificationHook`** (`adk-llm-bridge/workflows`) tells a run's
   owner when a step waits for them (`need`, from `step_waiting`, once per
-  step attempt and call ids), when the run settled (`settled`, from
-  `workflow_completed`) and when it stalled (`stalled`, from `checkStalled()`:
-  no event for `stallAfterMs`, at most one notice per `stallWindowMs`, and
-  never for a run paused on `workflow_waiting`). It is off by default and
+  step attempt and call ids), when the run settled (`settled`: `completed`
+  from `workflow_completed`; `cancelled` from an `error` event with code
+  `WORKFLOW_ABORTED`, else `failed`, never with the error message; a nested
+  workflow's end, which shares its parent's execution id, does not settle
+  the parent) and when it stalled (`stalled`, from `checkStalled()`: no
+  event for `stallAfterMs`, at most one notice per `stallWindowMs` even
+  across a pause and resume or overlapping checks, never for a run paused
+  on `workflow_waiting` or one that ended or woke during the check). It is
+  off by default and
   sends nothing without an `owner`. `createOwnerNotifier` builds the
   notifier: `none`, `command` (no shell, the notice as JSON on stdin, an
   environment of `PATH` only unless `env` is given, killed after
