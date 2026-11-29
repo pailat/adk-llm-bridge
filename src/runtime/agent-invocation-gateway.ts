@@ -29,6 +29,7 @@ import {
   CACHE_CREATION_METADATA_KEY,
   COST_METADATA_KEY,
 } from "../converters/cache-usage.js";
+import { defaultMaxOutputTokens } from "../core/default-max-output-tokens.js";
 import { isTempStateKey, withoutTempStateKeys } from "../utils/state.js";
 import { isWorkflowAgent } from "../workflows/internal/workflow-agent-brand.js";
 
@@ -195,8 +196,9 @@ export interface AgentInvocationIncomplete {
   /** `usageMetadata.thoughtsTokenCount`; reasoning counts against the cap. */
   thoughtsTokens?: number;
   /**
-   * `generateContentConfig.maxOutputTokens` of the author when exactly one
-   * `LlmAgent` has that name and sets one. This is the configured cap, not
+   * The author's cap when exactly one `LlmAgent` has that name, as in
+   * {@link AgentInvocationOutputSettings.maxOutputTokens}; absent where that
+   * records `"provider-default"`. This is the configured cap, not
    * necessarily the cap that was sent (callbacks and provider defaults can
    * change it).
    */
@@ -268,8 +270,13 @@ export interface AgentInvocationOutputSettings {
   /** Name of the `LlmAgent` that made the model calls. */
   author: string;
   /**
-   * `generateContentConfig.maxOutputTokens`, or `"provider-default"` when the
-   * agent sets none.
+   * `generateContentConfig.maxOutputTokens`. When the agent sets none and its
+   * `model` is an Anthropic instance, the `max_tokens` that instance sends
+   * instead: its `maxTokens`, else the global Anthropic `maxTokens`, else
+   * 4,096. Otherwise `"provider-default"`: the bridge sends no cap and the
+   * provider decides. An Anthropic agent whose `model` is a name string (such
+   * as `"claude-..."`) also records `"provider-default"`, although the bridge
+   * sends the global `maxTokens` or 4,096.
    */
   maxOutputTokens: number | "provider-default";
   /** The reasoning the agent asked for; see {@link AgentInvocationReasoningSetting}. */
@@ -935,7 +942,7 @@ function incompleteResponse(
   }
   const owners = llmAgentsByName(root).get(author);
   const owner = owners?.length === 1 ? owners[0] : undefined;
-  const cap = owner?.generateContentConfig?.maxOutputTokens;
+  const cap = owner ? outputCap(owner) : undefined;
   const usage = event.usageMetadata;
   return {
     finishReason,
@@ -975,15 +982,23 @@ function countOutputSettings(
   tally.settingsAuthors.add(author);
   const owners = llmAgentsByName(root).get(author);
   if (owners?.length !== 1 || !owners[0]) return;
-  const cap = owners[0].generateContentConfig?.maxOutputTokens;
   tally.outputSettings.push({
     author,
-    maxOutputTokens:
-      typeof cap === "number" && Number.isFinite(cap) && cap >= 0
-        ? cap
-        : "provider-default",
+    maxOutputTokens: outputCap(owners[0]) ?? "provider-default",
     reasoning: reasoningSetting(owners[0]),
   });
+}
+
+/**
+ * The output cap an `LlmAgent` configures: its
+ * `generateContentConfig.maxOutputTokens`, else the cap its model instance
+ * always sends (the Anthropic instance or global `maxTokens`), else
+ * `undefined`.
+ */
+function outputCap(agent: LlmAgent): number | undefined {
+  const cap = agent.generateContentConfig?.maxOutputTokens;
+  if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0) return cap;
+  return defaultMaxOutputTokens(agent.model);
 }
 
 /**

@@ -13,6 +13,7 @@ import {
 } from "@google/adk";
 import type { GenerateContentConfig } from "@google/genai";
 import { convertResponse } from "../../src/converters/response.js";
+import { AnthropicLlm } from "../../src/providers/anthropic/anthropic-llm.js";
 import { convertAnthropicResponse } from "../../src/providers/anthropic/converters/response.js";
 import {
   createWorkflowCheckpoint,
@@ -42,6 +43,19 @@ class RawLlm extends BaseLlm {
   }
   async connect(): Promise<BaseLlmConnection> {
     throw new Error("not implemented");
+  }
+}
+
+/** An Anthropic model with an instance `maxTokens` that yields one response. */
+class RawAnthropic extends AnthropicLlm {
+  constructor(
+    maxTokens: number,
+    readonly response: LlmResponse,
+  ) {
+    super({ model: "claude-acme", apiKey: "acme-test-key", maxTokens });
+  }
+  override async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
+    yield this.response;
   }
 }
 
@@ -321,6 +335,50 @@ describe("output settings on every step", () => {
         reasoning: "provider-default",
       },
     ]);
+  });
+
+  test("an Anthropic instance maxTokens is recorded when the agent sets no cap", async () => {
+    const reply: LlmResponse = {
+      content: { role: "model", parts: [{ text: "Acme report" }] },
+      finishReason: "STOP" as never,
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+    };
+    const capped = await runStep(
+      new LlmAgent({ name: "writer", model: new RawAnthropic(8_192, reply) }),
+    );
+    expect(capped.completed[0]?.result.outputSettings).toEqual([
+      {
+        author: "writer",
+        maxOutputTokens: 8_192,
+        reasoning: "provider-default",
+      },
+    ]);
+
+    // The agent's own cap is sent instead of the instance default.
+    const own = await runStep(
+      new LlmAgent({
+        name: "writer",
+        model: new RawAnthropic(8_192, reply),
+        generateContentConfig: { maxOutputTokens: 2_000 },
+      }),
+    );
+    expect(own.completed[0]?.result.outputSettings?.[0]?.maxOutputTokens).toBe(
+      2_000,
+    );
+
+    const cut = await runStep(
+      new LlmAgent({
+        name: "writer",
+        model: new RawAnthropic(8_192, {
+          ...reply,
+          finishReason: "MAX_TOKENS" as never,
+        }),
+      }),
+    );
+    expect(cut.failed[0]?.failure.error).toMatchObject({
+      code: "WORKFLOW_STEP_INCOMPLETE",
+      details: { maxOutputTokens: 8_192 },
+    });
   });
 
   test("the pilot step cut at the cap fails with the same keys in its details", async () => {

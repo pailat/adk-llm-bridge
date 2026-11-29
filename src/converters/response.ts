@@ -293,6 +293,26 @@ function cacheWriteTokens(
 }
 
 /**
+ * Whether `usage` reports the reasoning tokens outside `completion_tokens`:
+ * they are above 0 and `total_tokens` is prompt + completion + reasoning.
+ * With reasoning inside, the total is prompt + completion, so the two shapes
+ * cannot match at once.
+ *
+ * @internal
+ */
+function isReasoningOutsideCompletion(
+  usage: OpenAI.CompletionUsage,
+  reasoningTokens: number,
+): boolean {
+  return (
+    reasoningTokens > 0 &&
+    typeof usage.total_tokens === "number" &&
+    usage.total_tokens ===
+      usage.prompt_tokens + usage.completion_tokens + reasoningTokens
+  );
+}
+
+/**
  * Maps an OpenAI usage object to ADK `usageMetadata`.
  *
  * `completion_tokens_details.reasoning_tokens` (present on reasoning models) is
@@ -300,11 +320,14 @@ function cacheWriteTokens(
  * `prompt_tokens_details.cached_tokens` as `cachedContentTokenCount`
  * (`promptTokenCount` keeps OpenAI's meaning: it already includes cached tokens).
  *
- * `completion_tokens` includes the reasoning tokens, while genai's
+ * On OpenAI `completion_tokens` includes the reasoning tokens, while genai's
  * `candidatesTokenCount` does not (Gemini reports thoughts apart). So
  * `candidatesTokenCount` is `completion_tokens` minus the reasoning tokens, and
- * candidates plus thoughts equals `completion_tokens`. `totalTokenCount` is the
- * provider's total.
+ * candidates plus thoughts equals `completion_tokens`. Some providers (xAI)
+ * report the reasoning outside `completion_tokens`, which shows as
+ * `total_tokens = prompt + completion + reasoning`; then `completion_tokens` is
+ * already the visible output and is kept whole. Either way candidates plus
+ * thoughts is the billed output. `totalTokenCount` is the provider's total.
  *
  * @internal
  */
@@ -319,10 +342,12 @@ function buildUsageMetadata(
   const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
   if (reasoningTokens !== undefined && reasoningTokens !== null) {
     metadata.thoughtsTokenCount = reasoningTokens;
-    metadata.candidatesTokenCount = Math.max(
-      0,
-      usage.completion_tokens - reasoningTokens,
-    );
+    if (!isReasoningOutsideCompletion(usage, reasoningTokens)) {
+      metadata.candidatesTokenCount = Math.max(
+        0,
+        usage.completion_tokens - reasoningTokens,
+      );
+    }
   }
   const cachedTokens = usage.prompt_tokens_details?.cached_tokens;
   if (cachedTokens !== undefined && cachedTokens !== null) {

@@ -16,7 +16,10 @@
   **`AgentInvocationResult.outputSettings`** record, for each `LlmAgent` that
   sent a model response (even one without usage), its configured
   `maxOutputTokens` and reasoning (`thinkingConfig`, or `"provider-default"`
-  for either when unset), on successful steps too. They are the configured
+  for either when unset), on successful steps too. With no agent cap and an
+  Anthropic model instance, `maxOutputTokens` is the `max_tokens` that
+  instance sends (its `maxTokens`, the global `maxTokens`, or 4,096); an
+  Anthropic model name string still records `"provider-default"`. They are the configured
   values, not always the sent ones: Anthropic raises `max_tokens` above the
   thinking budget and sends a budget of at least 1,024, and a `thinkingConfig`
   without a budget sends effort `"medium"` on AI Gateway, OpenRouter and
@@ -34,6 +37,16 @@
   no `totalTokenCount`, it was prompt + completion and is now prompt +
   completion + reasoning, matching what providers that report a total count.
   Responses with a `totalTokenCount` are unchanged.
+
+### Fixed
+
+- **`candidatesTokenCount`** on OpenAI-compatible responses whose
+  `total_tokens` is prompt + completion + reasoning (xAI reports reasoning
+  outside `completion_tokens`): the bridge subtracted the reasoning from
+  `completion_tokens` anyway, so 9 completion and 240 reasoning tokens became
+  0 candidates, and the billed output came out as 240 instead of 249. It now
+  keeps `completion_tokens` whole for that shape. Usage where the total is
+  prompt + completion (OpenAI) is unchanged.
 
 ### Docs
 

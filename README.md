@@ -303,7 +303,7 @@ cache-creation tokens), `candidatesTokenCount`, `thoughtsTokenCount`,
 
 | Field | OpenAI-compatible (OpenAI, xAI, OpenRouter, AI Gateway) | Anthropic |
 |---|---|---|
-| `candidatesTokenCount` | `completion_tokens - reasoning_tokens`: visible output only | `output_tokens`, thinking included |
+| `candidatesTokenCount` | `completion_tokens - reasoning_tokens`: visible output only (`completion_tokens` as is when `total_tokens` is prompt + completion + reasoning, as xAI reports it) | `output_tokens`, thinking included |
 | `thoughtsTokenCount` | `completion_tokens_details.reasoning_tokens` | not set (no split reported) |
 | `totalTokenCount` | `total_tokens` = prompt + candidates + thoughts | prompt + `output_tokens` |
 
@@ -349,6 +349,11 @@ Every completed workflow step records what its agents were configured with
 in `outputSettings` (`maxOutputTokens` and `reasoning`, each
 `"provider-default"` when unset), and a `WORKFLOW_STEP_INCOMPLETE` failure
 carries the same `maxOutputTokens` and `reasoning` keys in its details.
+When an agent sets no `maxOutputTokens` and its `model` is an Anthropic
+instance, the step records the `max_tokens` that instance sends: its
+`maxTokens`, else the global Anthropic `maxTokens`, else 4,096. An Anthropic
+model given as a name string records `"provider-default"`, although the bridge
+still sends the global `maxTokens` or 4,096.
 These are the configured values, not always the sent ones: besides the
 Anthropic adjustments above, a `thinkingConfig` without a `thinkingBudget`
 (even `{}`) sends effort `"medium"` on AI Gateway and OpenRouter, and on
