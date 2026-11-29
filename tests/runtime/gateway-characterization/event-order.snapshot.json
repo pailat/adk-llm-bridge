@@ -2177,7 +2177,8 @@
           "events",
           "summary",
           "usage",
-          "models"
+          "models",
+          "outputSettings"
         ],
         "agentName": "first",
         "output": "first says hi",
@@ -2223,7 +2224,8 @@
           "events",
           "summary",
           "usage",
-          "models"
+          "models",
+          "outputSettings"
         ],
         "agentName": "second",
         "output": "second says hi",

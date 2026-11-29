@@ -24,7 +24,16 @@ records, when capture is on.
 The bridge adds `gen_ai.provider.name`, `gen_ai.response.model`,
 `gen_ai.response.id`, `server.address` and an ERROR status to ADK's
 `generate_content` span of a bridge provider. It creates no span of its own for
-those calls.
+those calls. ADK sets the token counts on that span from the bridge's
+`usageMetadata`: `gen_ai.usage.output_tokens` is candidates plus thoughts and
+`gen_ai.usage.reasoning.output_tokens` is `thoughtsTokenCount`, the part of
+the output spent on reasoning (Anthropic's
+`output_tokens_details.thinking_tokens`; absent when the response reports no
+reasoning count).
+
+The `ExternalAgent` spans set `gen_ai.provider.name` to the runtime's provider
+id (`claude`, `codex`, `fx`), and still set the deprecated
+`gen_ai.system=gcp.vertex.agent`; prefer `gen_ai.provider.name` in queries.
 
 ## The bridge's spans (ADK 2.4 names)
 
