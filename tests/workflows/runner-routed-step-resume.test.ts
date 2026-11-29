@@ -168,12 +168,21 @@ const ANSWER: Content = {
 
 /** Two turns of `agent` through a resumable Runner. */
 async function resumableTurns(agent: BaseAgent) {
+  const turn = await sessionTurns(agent, { resumable: true });
+  return { first: await turn(START), second: await turn(ANSWER) };
+}
+
+/** A function that runs one turn of `agent` on one session of a Runner. */
+async function sessionTurns(
+  agent: BaseAgent,
+  { resumable }: { resumable: boolean },
+) {
   const sessions = new InMemorySessionService();
   const runner = new Runner({
     appName: "acme",
     agent,
     sessionService: sessions,
-    resumabilityConfig: { isResumable: true },
+    ...(resumable ? { resumabilityConfig: { isResumable: true } } : {}),
   });
   const session = await sessions.createSession({
     appName: "acme",
@@ -190,7 +199,7 @@ async function resumableTurns(agent: BaseAgent) {
     }
     return events;
   };
-  return { first: await turn(START), second: await turn(ANSWER) };
+  return turn;
 }
 
 const askDefinition = defineWorkflow({
@@ -512,41 +521,88 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     expect(ask.calls).toBe(3);
   });
 
-  test("a custom gateway that runs the step on the Runner's session does not loop", async () => {
-    let gatewayRuns = 0;
-    const ask = new AskAgent();
-    /** Runs each step on the parent session first, as instrumentation might. */
-    class SameSessionGateway extends AgentInvocationGateway {
-      override async run(
-        request: AgentInvocationRequest,
-      ): Promise<AgentInvocationResult> {
-        gatewayRuns += 1;
-        if (gatewayRuns > 5) throw new Error("gateway recursion");
-        const context = new InvocationContext({
-          ...request.parentContext,
-          agent: ask,
-          userContent: request.input,
-        });
-        for await (const event of ask.runAsync(context)) {
-          expect(event.author).toBe("ask");
+  test.each([
+    ["resumable", true],
+    ["non-resumable", false],
+  ])(
+    "a custom gateway that runs the step on the Runner's session does not loop (%s)",
+    async (_, resumable) => {
+      let gatewayRuns = 0;
+      const ask = new AskAgent();
+      /** Runs each step on the parent session first, as instrumentation might. */
+      class SameSessionGateway extends AgentInvocationGateway {
+        override async run(
+          request: AgentInvocationRequest,
+        ): Promise<AgentInvocationResult> {
+          gatewayRuns += 1;
+          if (gatewayRuns > 5) throw new Error("gateway recursion");
+          const context = new InvocationContext({
+            ...request.parentContext,
+            agent: ask,
+            userContent: request.input,
+          });
+          for await (const event of ask.runAsync(context)) {
+            expect(event.author).toBe("ask");
+          }
+          return super.run(request);
         }
-        return super.run(request);
       }
-    }
+      const workflow = new WorkflowAgent({
+        name: "flow",
+        subAgents: [ask],
+        definition: askDefinition,
+        gateway: new SameSessionGateway({
+          resolveAgent: (name) => (name === "ask" ? ask : undefined),
+        }),
+      });
+
+      const turn = await sessionTurns(workflow, { resumable });
+      const first = await turn(START);
+      const second = await turn(ANSWER);
+
+      expect(typesOf(first, "flow").at(-1)).toBe("workflow_waiting");
+      expect(
+        typesOf(second, "flow").filter((t) => t === "workflow_completed"),
+      ).toHaveLength(1);
+      expect(gatewayRuns).toBe(2);
+    },
+  );
+
+  test("a repeated answer to a call the workflow already resumed with runs only the step agent", async () => {
+    const ask = new AskAgent();
     const workflow = new WorkflowAgent({
       name: "flow",
       subAgents: [ask],
       definition: askDefinition,
-      gateway: new SameSessionGateway({
-        resolveAgent: (name) => (name === "ask" ? ask : undefined),
-      }),
     });
+    const turn = await sessionTurns(workflow, { resumable: true });
+    await turn(START);
+    const second = await turn(ANSWER);
 
-    const { first, second } = await resumableTurns(workflow);
+    const retried = await turn(ANSWER);
 
-    expect(typesOf(first, "flow").at(-1)).toBe("workflow_waiting");
     expect(typesOf(second, "flow")).toContain("workflow_completed");
-    expect(gatewayRuns).toBe(2);
+    expect(typesOf(retried, "flow")).toEqual([]);
+    expect(retried.at(-1)?.author).toBe("ask");
+    expect(ask.calls).toBe(3);
+  });
+
+  test("the routing decision waits for the first iteration", async () => {
+    const ask = new AskAgent();
+    new WorkflowAgent({
+      name: "flow",
+      subAgents: [ask],
+      definition: askDefinition,
+    });
+    const context = {
+      agent: ask,
+      invocationId: "e-acme",
+      userContent: ANSWER,
+    } as unknown as InvocationContext;
+
+    const run = ask.runAsync(context);
+
+    await expect(run.next()).rejects.toThrow();
   });
 });
 

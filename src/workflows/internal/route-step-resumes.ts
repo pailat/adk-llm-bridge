@@ -1,19 +1,23 @@
 import type { BaseAgent, Event, InvocationContext } from "@google/adk";
 import { isDelegatedSession } from "../../runtime/agent-invocation-gateway.js";
+import { isWorkflowEvent } from "../events.js";
 import { isWorkflowAgent } from "./workflow-agent-brand.js";
 
 const ROUTED: unique symbol = Symbol.for("adk-llm-bridge.workflow-step-routed");
+const COUNTED: unique symbol = Symbol.for(
+  "adk-llm-bridge.workflow-runs-counted",
+);
 
 type RunMethod = (
   parentContext: InvocationContext,
 ) => AsyncGenerator<Event, void, void>;
 
 /**
- * Invocations in which a rerouted workflow is running. A step's run within
+ * Number of workflow runs going on in each invocation. A step's run within
  * one of them comes from that workflow, even through a custom gateway that
- * runs the step on the Runner's own session, and is never rerouted again.
+ * runs the step on the Runner's own session, and is never rerouted.
  */
-const reroutedInvocations = new Set<string>();
+const runningWorkflows = new Map<string, number>();
 
 /**
  * Sends a turn the ADK Runner hands straight to an agent below `workflow` to
@@ -27,22 +31,28 @@ const reroutedInvocations = new Set<string>();
  * that agent is the step agent or one of its descendants, which has no run of
  * its own to resume; the run waiting for the answer is the workflow's.
  *
- * Only a turn that answers a call the agent made, on the Runner's own session,
- * is rerouted, and only to a workflow above the agent that has events in the
- * invocation that made the call: the workflow that ran the step. Of those, the
- * outermost one runs, across any non-workflow agents between nested
- * workflows. Any other run of the agent runs the agent itself: its workflow
- * running it (on a gateway child session, or within the rerouted invocation),
- * a text turn on a Runner or an `AgentTool` rooted at it, or an answer to a
- * call it made on such a Runner. Live runs (`runLive`) are not rerouted: their
- * answers arrive through the live request queue, not the turn's user content.
+ * Only a turn that answers a call the agent made and no earlier turn answered,
+ * on the Runner's own session and outside any workflow run, is rerouted, and
+ * only to a workflow above the agent that emitted a `step_waiting` event for
+ * that call in the invocation that made it. Of those, the outermost one runs,
+ * across any non-workflow agents between nested workflows. Any other run of
+ * the agent runs the agent itself: its workflow running it (on a gateway
+ * child session, or on the Runner's session while a workflow runs in the
+ * invocation), a text turn on a Runner or an `AgentTool` rooted at it, an
+ * answer to a call it made on such a Runner, or a repeated answer. Live runs
+ * (`runLive`) are not rerouted: their answers arrive through the live request
+ * queue, not the turn's user content.
  *
- * Call it once the workflow is fully constructed: it patches the sub-agents'
- * `runAsync` in place.
+ * The route is decided on the run's first iteration, when ADK's own
+ * `runAsync` starts its work.
+ *
+ * Call it once the workflow is fully constructed: it patches the workflow's
+ * and its sub-agents' `runAsync` in place.
  *
  * @internal
  */
 export function routeStepResumesToWorkflow(workflow: BaseAgent): void {
+  countRuns(workflow);
   const pending = [...workflow.subAgents];
   for (let agent = pending.pop(); agent; agent = pending.pop()) {
     pending.push(...agent.subAgents);
@@ -53,26 +63,35 @@ export function routeStepResumesToWorkflow(workflow: BaseAgent): void {
   }
 }
 
-function routed(agent: BaseAgent, original: RunMethod): RunMethod {
-  return (parentContext) => {
-    const owner = routedOwner(agent, parentContext);
-    return owner
-      ? runRerouted(owner, parentContext)
-      : original.call(agent, parentContext);
+/** Counts every run of `workflow` in {@link runningWorkflows}. */
+function countRuns(workflow: BaseAgent): void {
+  const marked = workflow as unknown as Record<symbol, unknown>;
+  if (marked[COUNTED]) return;
+  marked[COUNTED] = true;
+  const original: RunMethod = workflow.runAsync;
+  workflow.runAsync = async function* (parentContext) {
+    const { invocationId } = parentContext;
+    runningWorkflows.set(
+      invocationId,
+      (runningWorkflows.get(invocationId) ?? 0) + 1,
+    );
+    try {
+      yield* original.call(workflow, parentContext);
+    } finally {
+      const left = (runningWorkflows.get(invocationId) ?? 1) - 1;
+      if (left > 0) runningWorkflows.set(invocationId, left);
+      else runningWorkflows.delete(invocationId);
+    }
   };
 }
 
-async function* runRerouted(
-  owner: BaseAgent,
-  context: InvocationContext,
-): AsyncGenerator<Event, void, void> {
-  const { invocationId } = context;
-  reroutedInvocations.add(invocationId);
-  try {
-    yield* owner.runAsync(context);
-  } finally {
-    reroutedInvocations.delete(invocationId);
-  }
+function routed(agent: BaseAgent, original: RunMethod): RunMethod {
+  return async function* (parentContext) {
+    const owner = routedOwner(agent, parentContext);
+    yield* owner
+      ? owner.runAsync(parentContext)
+      : original.call(agent, parentContext);
+  };
 }
 
 function routedOwner(
@@ -82,23 +101,29 @@ function routedOwner(
   if (
     context.agent !== agent ||
     isDelegatedSession(context.session) ||
-    reroutedInvocations.has(context.invocationId)
+    runningWorkflows.has(context.invocationId)
   ) {
     return undefined;
   }
-  const callInvocations = invocationsOfAnsweredCalls(agent, context);
-  if (callInvocations.size === 0) return undefined;
+  const openCalls = openCallsAnswered(agent, context);
+  if (openCalls.size === 0) return undefined;
   const events = context.session.events;
   let owner: BaseAgent | undefined;
   for (let parent = agent.parentAgent; parent; parent = parent.parentAgent) {
     const candidate = parent;
     if (
       isWorkflowAgent(candidate) &&
-      events.some(
-        (event) =>
+      events.some((event) => {
+        const waiting = event.customMetadata?.workflowEvent;
+        return (
           event.author === candidate.name &&
-          callInvocations.has(event.invocationId),
-      )
+          isWorkflowEvent(waiting) &&
+          waiting.type === "step_waiting" &&
+          waiting.functionCallIds.some(
+            (id) => openCalls.get(id) === event.invocationId,
+          )
+        );
+      })
     ) {
       owner = candidate;
     }
@@ -107,30 +132,38 @@ function routedOwner(
 }
 
 /**
- * Invocations in which `agent` made a call the turn answers: the only turn the
- * Runner routes to an agent below its root.
+ * Calls `agent` made that the turn answers and no earlier turn answered, by
+ * id, each with the invocation that made it: the answers a workflow may still
+ * wait for.
  */
-function invocationsOfAnsweredCalls(
+function openCallsAnswered(
   agent: BaseAgent,
   context: InvocationContext,
-): Set<string> {
+): Map<string, string> {
   const answered = new Set<string>();
   for (const part of context.userContent?.parts ?? []) {
     const id = part.functionResponse?.id;
     if (id) answered.add(id);
   }
-  const invocations = new Set<string>();
-  if (answered.size === 0) return invocations;
+  const calls = new Map<string, string>();
+  if (answered.size === 0) return calls;
+  const answeredBefore = new Set<string>();
   for (const event of context.session.events) {
-    if (
-      event.author === agent.name &&
-      event.content?.parts?.some((part) => {
-        const id = part.functionCall?.id;
-        return id !== undefined && answered.has(id);
-      })
-    ) {
-      invocations.add(event.invocationId);
+    for (const part of event.content?.parts ?? []) {
+      const callId = part.functionCall?.id;
+      if (callId && answered.has(callId) && event.author === agent.name) {
+        calls.set(callId, event.invocationId);
+      }
+      const responseId = part.functionResponse?.id;
+      if (
+        responseId &&
+        answered.has(responseId) &&
+        event.invocationId !== context.invocationId
+      ) {
+        answeredBefore.add(responseId);
+      }
     }
   }
-  return invocations;
+  for (const id of answeredBefore) calls.delete(id);
+  return calls;
 }
