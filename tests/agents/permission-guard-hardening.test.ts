@@ -85,6 +85,22 @@ describe.skipIf(process.platform === "win32")(
       ).toBeUndefined();
     });
 
+    test("`..` after an in-root deep symlink is collapsed before links are followed", () => {
+      const { base, root } = layout();
+      mkdirSync(join(root, "a", "b"), { recursive: true });
+      symlinkSync(join(root, "a", "b"), join(root, "hop"));
+      // A tool that normalizes the path writes `<base>/escaped.txt`.
+      const path = `${root}/hop/../../escaped.txt`;
+      expect(canonicalPath(path, root)).toBe(join(base, "escaped.txt"));
+      expect(
+        guardPermissionRequest(
+          { mode: "workspace-write", allowedPaths: [root] },
+          write(path),
+          { workingDirectory: root },
+        ),
+      ).toMatchObject({ behavior: "deny" });
+    });
+
     test("a symlink loop is denied", () => {
       const { root } = layout();
       symlinkSync(join(root, "b"), join(root, "a"));

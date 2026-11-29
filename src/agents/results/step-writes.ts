@@ -104,12 +104,18 @@ export interface StepWritesInput {
   readonly claimed: readonly string[];
   /**
    * The files the host saw change during the step, relative to the project
-   * root. With git, record the commit before the step and list
-   * `git diff --name-only --no-renames -z <base>` (staged, unstaged and
-   * committed changes, both sides of a rename) plus
-   * `git ls-files --others -z` without `--exclude-standard` (untracked files,
-   * ignored ones included). A plain `git diff --name-only` misses staged and
-   * committed changes and the source of a rename, so it fails open.
+   * root. With git, record the commit before the step (`base`) and pass the
+   * union of `git diff --name-only --no-renames -z <base>` (working tree),
+   * `git diff --cached --name-only --no-renames -z <base>` (index) and
+   * `git log --name-only --no-renames -m -z --format= <base>..HEAD` (every
+   * commit since `base`, so a change committed and then restored is still
+   * seen). For files git does not track, snapshot the untracked and ignored
+   * files (`git ls-files --others -z`, path plus content hash) before and
+   * after the step and add the paths that appeared, vanished or changed;
+   * listing them only after the step would report every pre-existing
+   * `node_modules` or `.env` file. A fresh worktree with no untracked or
+   * ignored files may skip the snapshot. Not seen either way: writes under
+   * `.git/`, files flagged assume-unchanged or skip-worktree, and other refs.
    */
   readonly actual: readonly string[];
   /**

@@ -51,9 +51,11 @@ const MAX_SYMLINK_HOPS = 40;
  * not exist yet) is followed too, so the result is where a write through it
  * would land. A leading `~` is the home directory.
  *
- * Components are walked one at a time, as the kernel does: each symlink is
- * followed before a `..` after it applies, so `hop/..` goes to the parent of
- * where `hop` points, not back to the directory holding `hop`.
+ * A `..` in `value` itself is collapsed lexically first, as `path.resolve`
+ * does, because that is how file tools read the path they are given: with
+ * `hop` a symlink, `hop/../x` is the `x` beside `hop`. A `..` inside a
+ * symlink's target is resolved as the kernel does, after the links before
+ * it are followed, since no tool normalizes a target it never sees.
  *
  * @param value - The path, absolute or relative to `base`.
  * @param base - Directory a relative path is resolved against.
@@ -62,11 +64,7 @@ const MAX_SYMLINK_HOPS = 40;
  * a caller can fail closed.
  */
 export function canonicalPath(value: string, base: string): string | undefined {
-  const expanded = expandHome(value);
-  const start = isAbsolute(expanded)
-    ? expanded
-    : `${resolve(base)}${sep}${expanded}`;
-  const physical = physicalPath(start);
+  const physical = physicalPath(resolve(base, expandHome(value)));
   if (physical === undefined) return undefined;
   // No symlink is left in `physical`; the real path of its deepest existing
   // ancestor only brings the case on disk.
@@ -90,8 +88,9 @@ function pathComponents(path: string): string[] {
 }
 
 /**
- * `start` (absolute) with every symlink on the way followed, component by
- * component, so a `..` applies to the physical parent. A missing component
+ * `start` (absolute, with no `..`) with every symlink on the way followed,
+ * component by component, so a `..` from a link's target applies to the
+ * physical parent. A missing component
  * is kept as is: nothing below it exists, so no link can follow it.
  */
 function physicalPath(start: string): string | undefined {

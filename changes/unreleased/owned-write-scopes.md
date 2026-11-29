@@ -29,6 +29,7 @@
 - **A dangling symlink with `..` no longer resolves beside the link**: the
   permission guard's path resolution (and so `createStepWriteRealPath`)
   expanded a dangling link's target lexically, so `link -> hop/../x`, with
-  `hop` pointing outside, resolved next to `hop` instead of outside. Paths
-  are now walked component by component, each symlink followed before a
-  `..` after it, and an entry that cannot be read fails closed.
+  `hop` pointing outside, resolved next to `hop` instead of outside. A `..`
+  inside a symlink's target is now resolved after the links before it, as
+  the kernel does, and an entry that cannot be read fails closed. A `..` in
+  the requested path itself is still collapsed first, as file tools do.

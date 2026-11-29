@@ -141,21 +141,33 @@ if (!check.ok) {
 ```
 
 The check is only as good as `actual`. With git, record the commit before
-the step (`base`) and collect, NUL-separated:
+the step (`base`) and pass the union of these NUL-separated lists:
 
-- `git diff --name-only --no-renames -z <base>`: unstaged, staged and
-  committed changes since `base`. `--no-renames` lists both sides of a
-  rename, so a file moved from `src/auth/` into an owned path still reports
-  its removal outside the scope;
-- `git ls-files --others -z`, without `--exclude-standard`: untracked files,
-  ignored ones included, so a write to an ignored `.env` is still seen.
+- `git diff --name-only --no-renames -z <base>`: the working tree against
+  `base`;
+- `git diff --cached --name-only --no-renames -z <base>`: the index against
+  `base`;
+- `git log --name-only --no-renames -m -z --format= <base>..HEAD`: every
+  file touched by a commit since `base`, so a change that was committed or
+  staged and then restored in the working tree is still listed;
+- for files git does not track, a snapshot of
+  `git ls-files --others -z` (untracked and ignored files) with a content
+  hash per path, taken before and after the step: add the paths that
+  appeared, vanished or changed. Listing these files only after the step
+  would report every pre-existing `node_modules` or local `.env` and fail
+  every step. In a fresh worktree with no untracked or ignored files before
+  the step, the list after the step is enough.
 
-A plain `git diff --name-only` fails open: it misses staged and committed
-changes and, with rename detection on, the source of a rename. Leaving out
-ignored files is a choice to trust the step with them.
+`--no-renames` lists both sides of a rename, so a file moved from
+`src/auth/` into an owned path still reports its removal outside the scope.
+A plain `git diff --name-only` fails open: it compares only the working tree
+with the index. The recipe still does not see writes under `.git/`, files
+flagged assume-unchanged or skip-worktree, or other refs; a host that needs
+those must compare them itself.
 
-`realPath` follows each symlink before a `..` after it, as the kernel does,
-so a dangling link to `hop/../x` where `hop` points outside the project lands
+`realPath` refuses a path with a `..` segment, and follows each `..` inside
+a symlink's target after the links before it, as the kernel does, so a
+dangling link to `hop/../x` where `hop` points outside the project lands
 outside it, not next to `hop`.
 
 Each path, changed or claimed, is checked as `checkChangedPaths` checks it,

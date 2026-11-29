@@ -1,4 +1,4 @@
-import { relative, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { canonicalPath, isUnder } from "../../agents/permissions/paths.js";
 
 /**
@@ -10,9 +10,12 @@ import { canonicalPath, isUnder } from "../../agents/permissions/paths.js";
  * it and resolved as the permission guard resolves a path: symlinks
  * followed, dangling ones too, and a file that does not exist yet (or was
  * deleted) resolved through its deepest existing ancestor. A leading `~` is
- * a name in the project, not the home directory. The result is the real
- * path relative to the root, with forward slashes, or `undefined` when it
- * lands outside the root or its symlinks loop. On a case-insensitive volume
+ * a name in the project, not the home directory. A path with a `..`
+ * segment is refused: canonical paths have none, and a `..` after a symlink
+ * reads one way to a tool that normalizes it and another to the kernel. The
+ * result is the real path relative to the root, with forward slashes, or
+ * `undefined` when it lands outside the root, has a `..` segment or its
+ * symlinks loop. On a case-insensitive volume
  * the real path has the case on disk, so owned paths must be spelled as on
  * disk.
  *
@@ -34,9 +37,8 @@ export function createStepWriteRealPath(
     );
   }
   return (path) => {
-    // Concatenated, not joined: `join` would drop `link/..` before the link
-    // is followed.
-    const real = canonicalPath(`${realRoot}${sep}${path}`, realRoot);
+    if (path.split(/[\\/]/).includes("..")) return undefined;
+    const real = canonicalPath(join(realRoot, path), realRoot);
     if (real === undefined || !isUnder(real, realRoot)) return undefined;
     const rel = relative(realRoot, real);
     return rel === "" ? "." : rel.split(sep).join("/");

@@ -268,6 +268,15 @@ describe("checkStepWrites: real paths", () => {
     expect(codes(result)).toEqual(["STEP_WRITE_DENIED", "STEP_WRITE_DENIED"]);
   });
 
+  test("createStepWriteRealPath refuses a path with a `..` segment", () => {
+    const { project } = workspace();
+    const realPath = createStepWriteRealPath(project);
+    expect(realPath("src/billing/hop/../a.ts")).toBeUndefined();
+    expect(realPath("src/billing/missing/../a.ts")).toBeUndefined();
+    expect(realPath("src\\billing\\..\\a.ts")).toBeUndefined();
+    expect(realPath("src/billing/a.ts")).toBe("src/billing/a.ts");
+  });
+
   test("a realPath that throws fails closed", () => {
     const result = checkStepWrites({
       owns: ["src/billing"],
@@ -281,13 +290,6 @@ describe("checkStepWrites: real paths", () => {
       "STEP_WRITE_REAL_PATH_ESCAPE",
       "STEP_WRITE_REAL_PATH_ESCAPE",
     ]);
-  });
-
-  test("follows a symlinked hop before the `..` after it", () => {
-    const { project } = workspace();
-    const realPath = createStepWriteRealPath(project);
-    expect(realPath("src/billing/hop/../x.ts")).toBeUndefined();
-    expect(realPath("src/billing/missing/../x.ts")).toBe("src/billing/x.ts");
   });
 
   test("reads a leading ~ as a name in the project", () => {
