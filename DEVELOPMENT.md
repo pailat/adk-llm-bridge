@@ -271,10 +271,13 @@ the combination. It bumps the devDependencies; the peer ranges in
   `claude-cli.ts`, `codex-cli.ts` and `model.ts` are reviewed against it
   (see [Extra args](docs/external-agent-isolation.md#extra-args)).
 - `tests/agents/driver/codex-sdk-exec.test.ts` pins the installed
-  `@openai/codex-sdk` version and the SHA-256 of its `CodexExec`, `Thread`
-  and `Codex` source. On a change, compare `CodexExec.run` with the
-  contained copy in `src/agents/driver/codex-sdk-exec.ts`, port what
-  changed, then record the version and the hashes again.
+  `@openai/codex-sdk` version and the SHA-256 of the bytes of its
+  `dist/index.js` (the whole module: the `CodexExec`, `Thread` and `Codex`
+  classes and the helpers that build argv and env, such as
+  `serializeConfigOverrides`, `prependPathDirs` and `findCodexPath`). On a
+  change, diff the old and new `dist/index.js`, port what changed into the
+  contained copy in `src/agents/driver/codex-sdk-exec.ts`, then record the
+  version and the hash again.
 - `tests/agents/driver/codex-sdk-epipe.test.ts` runs the SDK's own exec
   against a codex that exits mid-prompt and expects the uncaught `EPIPE`.
   When it fails, the SDK handles stdin errors itself: delete the contained

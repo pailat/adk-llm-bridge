@@ -2121,9 +2121,9 @@ the same binary and abort signal. The result:
 The copy follows `@openai/codex-sdk` 0.172.0 (it was adapted from the 0.167.0
 exec path; 0.172.0 still writes the prompt with no `error` listener), and the
 driver uses it only on 0.172.0 and on 0.167.2, whose `dist/` is
-byte-identical. A test hashes the source of the installed SDK's `CodexExec`,
-`Thread` and `Codex` classes and fails when it changes, so a bump re-reviews
-the copy; another test runs the SDK's own exec and fails once the `EPIPE` no
+byte-identical. A test hashes the bytes of the installed SDK's
+`dist/index.js` (its classes and the module-level helpers that build argv and
+env) and fails when any byte changes, so a bump re-reviews the copy; another test runs the SDK's own exec and fails once the `EPIPE` no
 longer escapes it, the sign to remove the copy. The optional peer is
 exactly `0.167.2 || 0.172.0`, and on each run the
 driver also reads the installed SDK's version (from the `package.json` beside
@@ -2192,8 +2192,8 @@ without failing on the peer.
 A new release becomes supported when it is added to the verified list,
 `SUPPORTED_CODEX_SDK_VERSIONS` in `src/agents/driver/codex-sdk-exec.ts`,
 together with the exact peer range. That happens only after the copied
-`CodexExec.run` is compared with the new SDK's, the source hashes in the pin
-test (`tests/agents/driver/codex-sdk-exec.test.ts`) are recorded again, and
+`CodexExec.run` and the helpers it calls are compared with the new SDK's
+`dist/index.js`, the file hash in the pin test (`tests/agents/driver/codex-sdk-exec.test.ts`) are recorded again, and
 the fault tests (`tests/agents/driver/codex-sdk-epipe.test.ts`) pass on it.
 The agent SDKs are grouped in Dependabot, so a bump arrives as one pull
 request that runs these tests.

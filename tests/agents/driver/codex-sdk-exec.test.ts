@@ -62,17 +62,17 @@ describe("the Codex SDK version the containment copies", () => {
 });
 
 /**
- * The SHA-256 of the source of the SDK classes the contained exec mirrors, as
- * the runtime prints them (`Function.prototype.toString`): `CodexExec` (argv,
- * env, spawn and the stdin write), `Thread` (the arguments it passes to
- * `exec.run`) and `Codex` (how it builds the exec). Reviewed on
- * `@openai/codex-sdk` 0.172.0, whose `dist/` is byte-identical to 0.167.2.
+ * The SHA-256 of the bytes of the SDK's `dist/index.js`, the one module the
+ * package exports (it imports only Node built-ins). Hashing the whole file
+ * covers the `CodexExec`, `Thread` and `Codex` classes and the module-level
+ * helpers that shape argv and env (`serializeConfigOverrides`,
+ * `flattenConfigOverrides`, `toTomlValue`, `formatTomlKey`, `prependPathDirs`,
+ * `pathEnvKey`, `findCodexPath`, `normalizeInput`), and does not depend on how
+ * the runtime prints a function. Reviewed on `@openai/codex-sdk` 0.172.0,
+ * whose `dist/` is byte-identical to 0.167.2.
  */
-const REVIEWED_CODEX_SDK_SOURCE_SHA256 = {
-  CodexExec: "1417c72a4949f0c2a69eae6a7c1664c2055b2d519a5736b6ca30cf60a34862eb",
-  Thread: "7d34c6864f95df29d963647c1302aa3d8bf050c2c0adc58b7cc6d3a397931801",
-  Codex: "fb310d520f3f315bd0d577b7a7db349a5a836369d1cd5ea8737cc924c2e139dc",
-} as const;
+const REVIEWED_CODEX_SDK_DIST_SHA256 =
+  "340f42940ffd5c7b31e6e11a159517339c048d30577d88cafeac976cd620f6a4";
 
 /** The keys `Thread` passes to `exec.run` on 0.172.0 (`CodexExecArgs`). */
 const REVIEWED_CODEX_EXEC_ARG_KEYS = [
@@ -99,27 +99,17 @@ const REVIEWED_CODEX_EXEC_ARG_KEYS = [
 
 describe("the SDK exec the contained copy mirrors", () => {
   test("has the reviewed source (a change must re-review the copy, or drop it once stdin errors are handled)", () => {
-    const client = new Codex({ codexPathOverride: "/opt/codex" });
-    const exec = (client as unknown as { exec: object }).exec;
-    const thread = client.startThread();
-    const sha256 = (source: string) =>
-      new Bun.CryptoHasher("sha256").update(source).digest("hex");
-    const actual = {
-      CodexExec: sha256(exec.constructor.toString()),
-      Thread: sha256(thread.constructor.toString()),
-      Codex: sha256(client.constructor.toString()),
-    };
-    const changed = Object.entries(actual)
-      .filter(
-        ([name, hash]) =>
-          REVIEWED_CODEX_SDK_SOURCE_SHA256[
-            name as keyof typeof REVIEWED_CODEX_SDK_SOURCE_SHA256
-          ] !== hash,
-      )
-      .map(
-        ([name, hash]) =>
-          `@openai/codex-sdk ${name} changed (sha256 ${hash}): re-review src/agents/driver/codex-sdk-exec.ts against it (argv, env, spawn options, the stdin write; delete the copy if the SDK now listens for stdin errors), then record the new hash here`,
-      );
+    // The file the package resolves to from this test, as the driver loads it.
+    const entry = Bun.resolveSync("@openai/codex-sdk", import.meta.dir);
+    const hash = new Bun.CryptoHasher("sha256")
+      .update(readFileSync(entry))
+      .digest("hex");
+    const changed =
+      hash === REVIEWED_CODEX_SDK_DIST_SHA256
+        ? []
+        : [
+            `@openai/codex-sdk ${entry} changed (sha256 ${hash}): re-review src/agents/driver/codex-sdk-exec.ts against it (argv, env, PATH prepending, spawn options, the stdin write; delete the copy if the SDK now listens for stdin errors), then record the new hash here`,
+          ];
     expect(changed).toEqual([]);
   });
 
@@ -162,6 +152,8 @@ describe.skipIf(process.platform === "win32")(
       options: Record<string, unknown>;
       thread: Record<string, unknown>;
       resume?: string;
+      /** Set on the SDK exec as `findCodexPath` would for a bundled binary. */
+      pathDirs?: string[];
       input: string | { type: string; text?: string; path?: string }[];
       outputSchema?: unknown;
     }
@@ -217,6 +209,15 @@ describe.skipIf(process.platform === "win32")(
         thread: { webSearchEnabled: false },
         input: "x",
       },
+      {
+        // The bundled binary's PATH dirs go first; one already on PATH is
+        // not repeated.
+        name: "PATH dirs of a bundled binary",
+        options: {},
+        thread: { model: "gpt-test" },
+        pathDirs: ["/opt/codex-path/bin", "/bin"],
+        input: "x",
+      },
     ];
 
     async function record(
@@ -235,6 +236,10 @@ describe.skipIf(process.platform === "win32")(
           ENV_FILE: envFile,
         },
       } as never);
+      if (testCase.pathDirs) {
+        (client as unknown as { exec: { pathDirs: string[] } }).exec.pathDirs =
+          [...testCase.pathDirs];
+      }
       if (contain) {
         expect(containCodexSdkClient(client)).toBe("contained");
       }
@@ -270,6 +275,11 @@ describe.skipIf(process.platform === "win32")(
         expect(sdk.argv.length).toBeGreaterThan(3);
         expect(contained.argv).toEqual(sdk.argv);
         expect(contained.env).toEqual(sdk.env);
+        if (testCase.pathDirs) {
+          expect(sdk.env).toContain(
+            `PATH=${testCase.pathDirs.join(":")}:/usr/bin`,
+          );
+        }
       });
     }
   },
