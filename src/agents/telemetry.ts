@@ -11,7 +11,10 @@ import {
   trace,
 } from "@opentelemetry/api";
 // One copy of the capture rules (the OTel GenAI variable, as in ADK).
-import { shouldCaptureMessageContent } from "../core/telemetry.js";
+import {
+  genAiProviderName,
+  shouldCaptureMessageContent,
+} from "../core/telemetry.js";
 import { AGENT_KIND_ATTRIBUTE } from "../runtime/agent-kind.js";
 import {
   itemTitle,
@@ -459,7 +462,13 @@ export class ExternalAgentRunTracer {
     const metadata = event ? readCustomMetadata(event) : {};
     const author = event?.author ?? this.#context.agent?.name;
     return {
+      // Deprecated by the OTel GenAI conventions in favor of
+      // `gen_ai.provider.name`; kept so existing queries on it still match.
       "gen_ai.system": "gcp.vertex.agent",
+      // The external runtime's provider id (`claude`, `codex`, `fx`): the
+      // runtime can route to more than one model vendor, so no semconv
+      // vendor value is claimed for it.
+      "gen_ai.provider.name": genAiProviderName(this.#providerId),
       "gen_ai.agent.name": author ?? "external_agent",
       ...(this.#requestModel
         ? { "gen_ai.request.model": this.#requestModel }

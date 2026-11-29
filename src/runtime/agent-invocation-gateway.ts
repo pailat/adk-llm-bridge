@@ -11,6 +11,7 @@ import {
   isBaseAgent,
   isBaseLlm,
   isBaseToolset,
+  isBuiltInPlanner,
   isFinalResponse,
   isLlmAgent,
   isLlmCallsLimitExceededError,
@@ -44,9 +45,27 @@ import { isWorkflowAgent } from "../workflows/internal/workflow-agent-brand.js";
 export interface AgentInvocationUsage {
   /** Summed `promptTokenCount`. */
   promptTokens: number;
-  /** Summed `candidatesTokenCount`. */
+  /**
+   * Summed `candidatesTokenCount`: the visible output (text and tool calls).
+   * It leaves out reasoning wherever the provider reports reasoning apart
+   * (OpenAI-compatible providers, AI Gateway and OpenRouter included, and
+   * Gemini); see `reasoningOutputTokens`. Anthropic reports no split, so
+   * there it holds the thinking tokens too. The billed output is
+   * `completionTokens + (reasoningOutputTokens ?? 0)`.
+   */
   completionTokens: number;
-  /** Summed `totalTokenCount` (prompt + completion when absent). */
+  /**
+   * Summed reasoning (thinking) output tokens, `thoughtsTokenCount`: OpenAI
+   * `completion_tokens_details.reasoning_tokens` or Gemini
+   * `thoughtsTokenCount`. Not part of `completionTokens`, and counted against
+   * `maxOutputTokens`. Absent when no event in the run reported one, such as
+   * an Anthropic run, whose thinking is inside `completionTokens`.
+   */
+  reasoningOutputTokens?: number;
+  /**
+   * Summed `totalTokenCount`, prompt plus all output, reasoning included.
+   * When a response reports none, its prompt + completion + reasoning tokens.
+   */
   totalTokens: number;
   /**
    * Summed `cachedContentTokenCount`. Cached tokens are part of
@@ -181,6 +200,66 @@ export interface AgentInvocationIncomplete {
    * change it).
    */
   maxOutputTokens?: number;
+  /**
+   * The author's configured reasoning, as in
+   * {@link AgentInvocationOutputSettings.reasoning}, when exactly one
+   * `LlmAgent` has that name.
+   */
+  reasoning?: AgentInvocationReasoningSetting;
+}
+
+/**
+ * The thinking settings an `LlmAgent` configures: the `thinkingConfig` of its
+ * `BuiltInPlanner` when it has one (ADK applies that one), else of its
+ * `generateContentConfig`. Only the fields the agent sets are present.
+ *
+ * @remarks
+ * The bridge maps them per provider: OpenAI-compatible providers get a
+ * `reasoning_effort` from `thinkingBudget`, and a budget of 0 or less sends
+ * nothing; AI Gateway and OpenRouter get a `reasoning` object (`effort` or
+ * `max_tokens`, `enabled: false` for a budget of 0 or less); Anthropic gets
+ * `thinking.budget_tokens`.
+ */
+export interface AgentInvocationThinkingSettings {
+  /** `thinkingConfig.thinkingBudget`. */
+  thinkingBudget?: number;
+  /** `thinkingConfig.thinkingLevel`. */
+  thinkingLevel?: string;
+  /** `thinkingConfig.includeThoughts`. */
+  includeThoughts?: boolean;
+}
+
+/**
+ * The reasoning an agent asked for: its {@link AgentInvocationThinkingSettings},
+ * or `"provider-default"` when it sets no `thinkingConfig`. Then the bridge
+ * sends no reasoning option and the provider decides; AI Gateway reasoning
+ * models reason by default.
+ */
+export type AgentInvocationReasoningSetting =
+  | "provider-default"
+  | AgentInvocationThinkingSettings;
+
+/**
+ * The output cap and reasoning one `LlmAgent` of the run was configured with,
+ * JSON-safe.
+ *
+ * @remarks
+ * These are the agent's configured values, not proof of what was sent:
+ * callbacks can change the request. Reasoning tokens count against
+ * `maxOutputTokens` on OpenAI-compatible providers (AI Gateway included) and
+ * on Anthropic, so a reasoning model can spend the whole cap before it writes
+ * any text.
+ */
+export interface AgentInvocationOutputSettings {
+  /** Name of the `LlmAgent` that made the model calls. */
+  author: string;
+  /**
+   * `generateContentConfig.maxOutputTokens`, or `"provider-default"` when the
+   * agent sets none.
+   */
+  maxOutputTokens: number | "provider-default";
+  /** The reasoning the agent asked for; see {@link AgentInvocationReasoningSetting}. */
+  reasoning: AgentInvocationReasoningSetting;
 }
 
 /**
@@ -225,6 +304,13 @@ export interface AgentInvocationResult {
    * custom agent.
    */
   models?: AgentInvocationModels;
+  /**
+   * The output cap and reasoning of each `LlmAgent` that reported model usage
+   * in the run, once per agent name, in first-seen order; see
+   * {@link AgentInvocationOutputSettings}. A name that no `LlmAgent`, or more
+   * than one, has in the agent tree is left out. Absent when no entry is left.
+   */
+  outputSettings?: AgentInvocationOutputSettings[];
   /**
    * Merged state delta of the non-partial events, without ADK `temp:` keys;
    * absent when empty.
@@ -673,6 +759,10 @@ interface RunTally {
   usage: AgentInvocationUsage;
   /** Model ids seen on non-partial events. */
   models: ModelTally;
+  /** Output settings of the authors that reported usage, first-seen order. */
+  outputSettings: AgentInvocationOutputSettings[];
+  /** Authors already looked up for {@link RunTally.outputSettings}. */
+  settingsAuthors: Set<string>;
   /** Errors seen (event errors and thrown errors). */
   errors: number;
   /** Message of the last error. */
@@ -725,6 +815,8 @@ function emptyTally(): RunTally {
       externalAuthors: new Set(),
       unfoundAuthors: new Set(),
     },
+    outputSettings: [],
+    settingsAuthors: new Set(),
     errors: 0,
     error: undefined,
     errorKind: undefined,
@@ -786,6 +878,7 @@ function countEvent(
     // A streamed function call is repeated on the final event.
     tally.toolCalls += getFunctionCalls(persisted).length;
     addUsage(tally.usage, persisted);
+    countOutputSettings(tally, persisted, agent);
     countModels(tally.models, persisted, agent);
   }
   if (persisted.errorMessage) {
@@ -827,10 +920,8 @@ function incompleteResponse(
     return undefined;
   }
   const owners = llmAgentsByName(root).get(author);
-  const cap =
-    owners?.length === 1
-      ? owners[0]?.generateContentConfig?.maxOutputTokens
-      : undefined;
+  const owner = owners?.length === 1 ? owners[0] : undefined;
+  const cap = owner?.generateContentConfig?.maxOutputTokens;
   const usage = event.usageMetadata;
   return {
     finishReason,
@@ -842,6 +933,56 @@ function incompleteResponse(
       ? { thoughtsTokens: usage.thoughtsTokenCount }
       : {}),
     ...(typeof cap === "number" ? { maxOutputTokens: cap } : {}),
+    ...(owner ? { reasoning: reasoningSetting(owner) } : {}),
+  };
+}
+
+/**
+ * Adds the output settings of a non-partial event's author the first time
+ * that author reports usage. An author no `LlmAgent`, or more than one, is
+ * named after in the tree of `root` is skipped: its settings are not known.
+ */
+function countOutputSettings(
+  tally: RunTally,
+  event: Event,
+  root: BaseAgent,
+): void {
+  const { author } = event;
+  if (!event.usageMetadata || !author || tally.settingsAuthors.has(author)) {
+    return;
+  }
+  tally.settingsAuthors.add(author);
+  const owners = llmAgentsByName(root).get(author);
+  if (owners?.length !== 1 || !owners[0]) return;
+  const cap = owners[0].generateContentConfig?.maxOutputTokens;
+  tally.outputSettings.push({
+    author,
+    maxOutputTokens:
+      typeof cap === "number" && Number.isFinite(cap) && cap >= 0
+        ? cap
+        : "provider-default",
+    reasoning: reasoningSetting(owners[0]),
+  });
+}
+
+/**
+ * The reasoning an `LlmAgent` configures. A `BuiltInPlanner`'s
+ * `thinkingConfig` wins over `generateContentConfig.thinkingConfig`, as ADK
+ * applies it to the request.
+ */
+function reasoningSetting(agent: LlmAgent): AgentInvocationReasoningSetting {
+  const planned = isBuiltInPlanner(agent.planner)
+    ? agent.planner.thinkingConfig
+    : undefined;
+  const thinking = planned ?? agent.generateContentConfig?.thinkingConfig;
+  if (!thinking) return "provider-default";
+  const { thinkingBudget, thinkingLevel, includeThoughts } = thinking;
+  return {
+    ...(typeof thinkingBudget === "number" && Number.isFinite(thinkingBudget)
+      ? { thinkingBudget }
+      : {}),
+    ...(typeof thinkingLevel === "string" ? { thinkingLevel } : {}),
+    ...(typeof includeThoughts === "boolean" ? { includeThoughts } : {}),
   };
 }
 
@@ -1166,6 +1307,9 @@ function aggregateResult(
     },
     usage: { ...tally.usage, toolCalls: tally.toolCalls },
     ...modelsKey(runModels(agent, tally)),
+    ...(tally.outputSettings.length > 0
+      ? { outputSettings: tally.outputSettings }
+      : {}),
     ...(Object.keys(stateDelta).length > 0 ? { stateDelta } : {}),
     ...(tally.finishReason ? { finishReason: tally.finishReason } : {}),
     ...(tally.incomplete ? { incomplete: tally.incomplete } : {}),
@@ -1761,9 +1905,20 @@ function addUsage(usage: AgentInvocationUsage, event: Event): void {
   if (!meta) return;
   const prompt = meta.promptTokenCount ?? 0;
   const completion = meta.candidatesTokenCount ?? 0;
+  const reasoning = meta.thoughtsTokenCount;
+  const reported =
+    typeof reasoning === "number" &&
+    Number.isFinite(reasoning) &&
+    reasoning >= 0
+      ? reasoning
+      : undefined;
   usage.promptTokens += prompt;
   usage.completionTokens += completion;
-  usage.totalTokens += meta.totalTokenCount ?? prompt + completion;
+  if (reported !== undefined) {
+    usage.reasoningOutputTokens = (usage.reasoningOutputTokens ?? 0) + reported;
+  }
+  usage.totalTokens +=
+    meta.totalTokenCount ?? prompt + completion + (reported ?? 0);
   usage.cachedTokens += meta.cachedContentTokenCount ?? 0;
   const written = event.customMetadata?.[CACHE_CREATION_METADATA_KEY];
   if (typeof written === "number" && Number.isFinite(written) && written >= 0) {

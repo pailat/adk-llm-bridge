@@ -299,16 +299,52 @@ message. Warnings go through ADK's logger (`setLogger`) as
 
 `usageMetadata` reports `promptTokenCount` (including cache-read and
 cache-creation tokens), `candidatesTokenCount`, `thoughtsTokenCount`,
-`cachedContentTokenCount` and `totalTokenCount`. `thoughtsTokenCount` is set
-by OpenAI-compatible providers only. There, `candidatesTokenCount` includes
-reasoning tokens, as OpenAI's `completion_tokens` does, and
-`thoughtsTokenCount` is that reasoning part: do not add the two.
+`cachedContentTokenCount` and `totalTokenCount`, with Gemini's meaning:
+
+| Field | OpenAI-compatible (OpenAI, xAI, OpenRouter, AI Gateway) | Anthropic |
+|---|---|---|
+| `candidatesTokenCount` | `completion_tokens - reasoning_tokens`: visible output only | `output_tokens`, thinking included |
+| `thoughtsTokenCount` | `completion_tokens_details.reasoning_tokens` | not set (no split reported) |
+| `totalTokenCount` | `total_tokens` = prompt + candidates + thoughts | prompt + `output_tokens` |
+
+So the billed output is `candidatesTokenCount + (thoughtsTokenCount ?? 0)`:
+add the two, they do not overlap. Workflow step usage and
+`AgentInvocationUsage` keep the same split: `completionTokens` is the
+visible output and `reasoningOutputTokens` the reasoning.
 
 Tokens written to the prompt cache are in
 `customMetadata.cacheCreationTokenCount`. Anthropic models cache by default when
 the request can be reused (tools or
 earlier turns; see [Prompt caching](./docs/prompt-caching.md)); set
 `promptCaching: true` to always cache or `false` to turn it off.
+
+### Output cap and reasoning
+
+`maxOutputTokens` caps reasoning plus visible output on OpenAI-compatible
+providers (sent as `max_completion_tokens` to reasoning models) and on
+Anthropic (`max_tokens`, which `thinking.budget_tokens` must stay under).
+AI Gateway reasoning models reason by default when the request sets no
+reasoning, and the gateway publishes no default effort, so a step can spend
+its whole cap on reasoning and stop with `MAX_TOKENS` and little or no text.
+Set both on each step's agent:
+
+```typescript
+const writer = new LlmAgent({
+  name: "writer",
+  model: AIGateway("acme/reasoner-1"),
+  generateContentConfig: {
+    maxOutputTokens: 16_000,
+    // AI Gateway gets `reasoning.effort` or `reasoning.max_tokens`, by model
+    // family; a budget of 0 sends `reasoning.enabled: false`.
+    thinkingConfig: { thinkingBudget: 4_096 },
+  },
+});
+```
+
+Every completed workflow step records what its agents were configured with
+in `outputSettings` (`maxOutputTokens` and `reasoning`, each
+`"provider-default"` when unset), and a `WORKFLOW_STEP_INCOMPLETE` failure
+carries the same `maxOutputTokens` and `reasoning` keys in its details.
 
 ### Telemetry
 

@@ -1,5 +1,6 @@
 import type { Event } from "@google/adk";
 import type { Content } from "@google/genai";
+import type { AgentInvocationOutputSettings } from "../runtime/agent-invocation-gateway.js";
 import type { WorkflowUserEvent } from "./events.js";
 import { toJsonSafeRecord } from "./internal/json-safe-record.js";
 
@@ -92,11 +93,29 @@ export interface WorkflowStep {
  * providers reported; it is not computed from a price table.
  */
 export interface WorkflowStepUsage {
-  /** Summed prompt tokens. */
+  /** Summed prompt tokens (`promptTokenCount`, cache reads and writes included). */
   promptTokens: number;
-  /** Summed completion tokens. */
+  /**
+   * Summed visible output tokens (`candidatesTokenCount`). Reasoning is left
+   * out wherever the provider reports it apart (OpenAI-compatible providers,
+   * AI Gateway and OpenRouter included, and Gemini) and is in
+   * `reasoningOutputTokens`. Anthropic reports no split, so there it includes
+   * the thinking tokens. The billed output is
+   * `completionTokens + (reasoningOutputTokens ?? 0)`.
+   */
   completionTokens: number;
-  /** Summed total tokens. */
+  /**
+   * Summed reasoning (thinking) output tokens (`thoughtsTokenCount`, from
+   * OpenAI `completion_tokens_details.reasoning_tokens` or Gemini). Not part of
+   * `completionTokens`, and counted against `maxOutputTokens`. Absent when no
+   * model call of the step reported one (an Anthropic step, an
+   * `ExternalAgent` step) and in results saved before it existed.
+   */
+  reasoningOutputTokens?: number;
+  /**
+   * Summed total tokens, prompt plus all output, reasoning included (prompt +
+   * completion + reasoning for a response that reports no total).
+   */
   totalTokens: number;
   /** Summed cached prompt tokens; part of `promptTokens`, not added on top. */
   cachedTokens: number;
@@ -194,6 +213,17 @@ export interface WorkflowStepResult {
    * strings, or the checkpoint is rejected as corrupt.
    */
   models?: WorkflowStepModels;
+  /**
+   * The configured `maxOutputTokens` and reasoning of each `LlmAgent` that
+   * made model calls in the successful attempt, once per agent, in first-seen
+   * order (`AgentInvocationOutputSettings`). A capped step's
+   * `WORKFLOW_STEP_INCOMPLETE` details carry the same `maxOutputTokens` and
+   * `reasoning` keys. Absent when no such agent ran (an `ExternalAgent` or
+   * custom agent step) and in checkpoints saved before it existed. When
+   * present in a stored checkpoint it must be an array of well-formed entries,
+   * or the checkpoint is rejected as corrupt.
+   */
+  outputSettings?: AgentInvocationOutputSettings[];
   /**
    * Finish reason of the response that produced `output`, such as `STOP`, or
    * `MAX_TOKENS` for a step that opted into `allowIncompleteOutput`. Absent

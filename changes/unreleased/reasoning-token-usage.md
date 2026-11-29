@@ -1,0 +1,42 @@
+### Added
+
+- **`WorkflowStepUsage.reasoningOutputTokens`** and
+  **`AgentInvocationUsage.reasoningOutputTokens`** sum the reasoning
+  (thinking) tokens the providers report (`thoughtsTokenCount`: OpenAI-compatible
+  `completion_tokens_details.reasoning_tokens`, Gemini `thoughtsTokenCount`).
+  `completionTokens` never included them on those providers, so a reasoning
+  step looked cheaper than it was billed: an AI Gateway step that reported
+  4,339 completion tokens was billed 12,000 output tokens, 7,661 of them
+  reasoning. The billed output is now
+  `completionTokens + (reasoningOutputTokens ?? 0)`. The field is absent when
+  no call reported reasoning (Anthropic counts thinking inside
+  `completionTokens`) and in results saved before it existed. Existing fields
+  keep their meaning, and their TSDoc now says exactly what each counts.
+- **`WorkflowStepResult.outputSettings`** and
+  **`AgentInvocationResult.outputSettings`** record, for each `LlmAgent` that
+  made model calls, its configured `maxOutputTokens` and reasoning
+  (`thinkingConfig`, or `"provider-default"` for either when unset), on
+  successful steps too. `WORKFLOW_STEP_INCOMPLETE` details and
+  `AgentInvocationIncomplete` gain the same `reasoning` key next to
+  `maxOutputTokens`. New types `AgentInvocationOutputSettings`,
+  `AgentInvocationReasoningSetting` and `AgentInvocationThinkingSettings`.
+- **`ExternalAgent`** spans set `gen_ai.provider.name` to the runtime's
+  provider id. They keep `gen_ai.system`, which the OpenTelemetry GenAI
+  conventions deprecate.
+
+### Changed
+
+- **`totalTokens`** of step and invocation usage: for a response that reports
+  no `totalTokenCount`, it was prompt + completion and is now prompt +
+  completion + reasoning, matching what providers that report a total count.
+  Responses with a `totalTokenCount` are unchanged.
+
+### Docs
+
+- The README section "Usage and cache tokens" said `candidatesTokenCount`
+  includes the reasoning tokens on OpenAI-compatible providers. It does not
+  (since 0.7.0 it is `completion_tokens - reasoning_tokens`): add
+  `thoughtsTokenCount` to it for the billed output. A new section "Output cap
+  and reasoning" explains that AI Gateway reasoning models reason by default,
+  that `maxOutputTokens` caps reasoning plus visible output, and how to set
+  both per step.

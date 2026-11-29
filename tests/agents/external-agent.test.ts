@@ -273,6 +273,7 @@ describe("ExternalAgent ADK event formatting", () => {
     expect(spans).toHaveLength(1);
     expect(spans[0].attributes).toMatchObject({
       "gen_ai.system": "gcp.vertex.agent",
+      "gen_ai.provider.name": CODEX_PROVIDER.id,
       "gen_ai.operation.name": "call_llm",
       "gcp.vertex.agent.provider_id": CODEX_PROVIDER.id,
       "gcp.vertex.agent.event_title": "codex_agent: final response",
