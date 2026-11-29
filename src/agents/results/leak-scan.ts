@@ -144,7 +144,8 @@ export interface LeakScanInput {
    */
   readonly maxTotalBytes?: number;
   /**
-   * Findings returned; the count of hits still covers every hit.
+   * Findings returned, and hits kept per source while scanning, so memory
+   * stays bounded; the counts and the gate still cover every hit.
    *
    * @defaultValue `1000`
    */
@@ -366,10 +367,27 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
           const start = line - pattern.innerNewlines;
           const key = `${id}\u0000${start}`;
           const hit = hits.get(key);
-          if (hit === undefined) {
-            hits.set(key, { pattern, line: start, count: 1 });
-          } else {
+          if (hit !== undefined) {
             hit.count += 1;
+            if (hit.known) knownHits += 1;
+            else found += 1;
+            continue;
+          }
+          const isKnown = known.has(
+            baselineKey(source.path, pattern.secret, start),
+          );
+          if (isKnown) knownHits += 1;
+          else {
+            found += 1;
+            gating = true;
+          }
+          // At most maxFindings hits are kept per source, so memory stays
+          // bounded whatever the input; the counts and the gate still cover
+          // the ones left out.
+          if (hits.size < maxFindings) {
+            hits.set(key, { pattern, line: start, count: 1, known: isKnown });
+          } else {
+            findingsTruncated = true;
           }
         }
         if (byte === NEWLINE) line += 1;
@@ -390,11 +408,7 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
       }
     }
     for (const hit of hits.values()) {
-      const isKnown = known.has(
-        baselineKey(source.path, hit.pattern.secret, hit.line),
-      );
-      if (isKnown) knownHits += hit.count;
-      else found += hit.count;
+      const isKnown = hit.known;
       push({
         code: isKnown ? "LEAK_SECRET_KNOWN" : "LEAK_SECRET_FOUND",
         severity: isKnown ? "low" : "high",
@@ -430,6 +444,7 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
 interface MutableHit {
   readonly pattern: Pattern;
   readonly line: number;
+  readonly known: boolean;
   count: number;
 }
 
@@ -514,6 +529,10 @@ function buildAutomaton(
     if (!forms.has(json)) forms.set(json, "json");
     const url = percentEncode(value);
     if (url !== undefined && !forms.has(url)) forms.set(url, "url");
+    // Percent-encoding is case-insensitive in its hex digits; some tools
+    // emit `%2f` where `encodeURIComponent` emits `%2F`.
+    const lower = url?.replace(/%[0-9A-F]{2}/gu, (hex) => hex.toLowerCase());
+    if (lower !== undefined && !forms.has(lower)) forms.set(lower, "url");
     for (const [text, encoding] of forms) {
       const bytes = text === value ? raw : encoder.encode(text);
       let innerNewlines = 0;

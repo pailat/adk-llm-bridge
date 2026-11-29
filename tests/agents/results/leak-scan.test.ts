@@ -91,6 +91,23 @@ describe("scanForLeaks: hits", () => {
     expect(JSON.stringify(scan)).not.toContain(TOKEN);
   });
 
+  test("finds the percent-encoded form with lowercase hex", () => {
+    const lower = encodeURIComponent(TOKEN).replace(/%[0-9A-F]{2}/g, (hex) =>
+      hex.toLowerCase(),
+    );
+    const scan = scanForLeaks({
+      secrets: SECRETS,
+      sources: [source("transcript", "log.txt", `GET /cb?t=${lower}`)],
+    });
+    expect(scan.ok).toBe(false);
+    expect(scan.findings).toEqual([
+      expect.objectContaining({
+        secret: "ACME_GATEWAY_TOKEN",
+        encoding: "url",
+      }),
+    ]);
+  });
+
   test("finds a value split across chunks and in bytes, with lines counted across chunks", () => {
     const encoder = new TextEncoder();
     const scan = scanForLeaks({
@@ -293,6 +310,36 @@ describe("scanForLeaks: bounds", () => {
     expect(scan.findings).toHaveLength(2);
     expect(scan.findingsTruncated).toBe(true);
     expect(scan.counts.found).toBe(5);
+  });
+
+  test("bounds the hits kept per source while counts and gating stay exact", () => {
+    const lines = 50_000;
+    const scan = scanForLeaks({
+      secrets: SECRETS,
+      maxFindings: 3,
+      baseline: [{ path: "many", secret: "ACME_API_KEY", line: 1 }],
+      sources: [source("output", "many", `${KEY}\n`.repeat(lines))],
+    });
+    expect(scan.ok).toBe(false);
+    expect(scan.findings).toHaveLength(3);
+    expect(scan.findingsTruncated).toBe(true);
+    expect(scan.counts).toEqual(
+      expect.objectContaining({ found: lines - 1, known: 1 }),
+    );
+  });
+
+  test("a dropped hit past the cap still gates when the kept ones are known", () => {
+    const scan = scanForLeaks({
+      secrets: SECRETS,
+      maxFindings: 1,
+      baseline: [{ path: "mixed", secret: "ACME_API_KEY", line: 1 }],
+      sources: [source("output", "mixed", `${KEY}\n${KEY}\n`)],
+    });
+    expect(scan.ok).toBe(false);
+    expect(scan.findingsTruncated).toBe(true);
+    expect(scan.counts).toEqual(
+      expect.objectContaining({ found: 1, known: 1 }),
+    );
   });
 
   test("refuses host errors: too many secrets, a duplicate name, an oversized value", () => {

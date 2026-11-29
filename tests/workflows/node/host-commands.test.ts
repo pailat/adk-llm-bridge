@@ -418,6 +418,33 @@ describe("resolveHostCommand", () => {
     ]);
   });
 
+  test("an explicit undefined param is absent: the default fills it", () => {
+    const result = resolveHostCommand({
+      contract: TEST,
+      pins,
+      params: { path: "a.ts", timeout: undefined, bail: undefined },
+      dirs: DIRS,
+      hostEnv,
+    });
+    expect(result.ok ? result.command.argv : result.issues).toEqual([
+      "bun",
+      "test",
+      "a.ts",
+      "--timeout=30",
+      "--bail=false",
+    ]);
+    const required = resolveHostCommand({
+      contract: TEST,
+      pins,
+      params: { path: undefined },
+      dirs: DIRS,
+      hostEnv,
+    });
+    expect(required.ok ? [] : codes(required.issues)).toEqual([
+      "HOST_COMMAND_PARAM_MISSING",
+    ]);
+  });
+
   test("refuses a lane cwd when the run has no lane", () => {
     const result = resolveHostCommand({
       contract: TEST,
@@ -442,6 +469,7 @@ describe("resolveHostCommand", () => {
         "HOST_COMMAND_PINS_INVALID",
         "HOST_COMMAND_PIN_CHANGED",
         "HOST_COMMAND_PROGRAM_CHANGED",
+        "HOST_COMMAND_PROGRAM_UNRESOLVED",
         "HOST_COMMAND_REMOVED",
         "HOST_COMMAND_UNPINNED",
         "HOST_COMMAND_VERSION_CHANGED",
@@ -469,5 +497,129 @@ describe("hostProgramDigest", () => {
 
   test("throws when the program cannot be read", () => {
     expect(() => hostProgramDigest("/nonexistent/acme-lint")).toThrow();
+  });
+});
+
+describe("resolveHostCommand: program path", () => {
+  let dir: string | undefined;
+  afterEach(() => {
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  const BARE: HostCommandContract = {
+    id: "acme-check",
+    version: "1",
+    argv: ["acme-check", "--all"],
+    cwd: "project-root",
+    envNames: [],
+  };
+
+  function programFile(bytes: string): string {
+    dir = mkdtempSync(join(tmpdir(), "acme-program-"));
+    const file = join(dir, "acme-check");
+    writeFileSync(file, bytes);
+    return file;
+  }
+
+  test("spawns the resolved path whose digest the run pinned", () => {
+    const file = programFile("acme check v1");
+    const program = {
+      version: "acme-check 1",
+      digest: hostProgramDigest(file),
+    };
+    const pins = pinHostCommands([{ contract: BARE, program }]);
+    const result = resolveHostCommand({
+      contract: BARE,
+      program,
+      programPath: file,
+      pins,
+      params: {},
+      dirs: DIRS,
+      hostEnv: {},
+    });
+    expect(result.ok ? result.command.argv : result.issues).toEqual([
+      file,
+      "--all",
+    ]);
+  });
+
+  test("refuses a pinned bare program without its resolved path", () => {
+    const program = { version: "acme-check 1", digest: PROGRAM.digest };
+    const pins = pinHostCommands([{ contract: BARE, program }]);
+    const result = resolveHostCommand({
+      contract: BARE,
+      program,
+      pins,
+      params: {},
+      dirs: DIRS,
+      hostEnv: {},
+    });
+    expect(result.ok ? [] : codes(result.issues)).toEqual([
+      "HOST_COMMAND_PROGRAM_UNRESOLVED",
+    ]);
+  });
+
+  test("refuses a resolved file whose bytes changed since the pin", () => {
+    const file = programFile("acme check v1");
+    const program = {
+      version: "acme-check 1",
+      digest: hostProgramDigest(file),
+    };
+    const pins = pinHostCommands([{ contract: BARE, program }]);
+    writeFileSync(file, "acme check v2");
+    const result = resolveHostCommand({
+      contract: BARE,
+      program,
+      programPath: file,
+      pins,
+      params: {},
+      dirs: DIRS,
+      hostEnv: {},
+    });
+    expect(result.ok ? [] : codes(result.issues)).toEqual([
+      "HOST_COMMAND_PROGRAM_CHANGED",
+    ]);
+  });
+
+  test("refuses a path that is relative, unreadable or another program", () => {
+    const file = programFile("acme check v1");
+    const program = {
+      version: "acme-check 1",
+      digest: hostProgramDigest(file),
+    };
+    const pins = pinHostCommands([{ contract: BARE, program }]);
+    const run = (programPath: string) =>
+      resolveHostCommand({
+        contract: BARE,
+        program,
+        programPath,
+        pins,
+        params: {},
+        dirs: DIRS,
+        hostEnv: {},
+      });
+    for (const path of [
+      "bin/acme-check",
+      join(dir as string, "missing", "acme-check"),
+      join(dir as string, "acme-other"),
+    ]) {
+      const result = run(path);
+      expect(result.ok ? [] : codes(result.issues)).toEqual([
+        "HOST_COMMAND_PROGRAM_UNRESOLVED",
+      ]);
+    }
+    const absolute = { ...BARE, argv: ["/usr/bin/acme-check", "--all"] };
+    const other = resolveHostCommand({
+      contract: absolute,
+      programPath: file,
+      pins: pinHostCommands([{ contract: absolute }]),
+      params: {},
+      dirs: DIRS,
+      hostEnv: {},
+    });
+    expect(other.ok ? [] : codes(other.issues)).toEqual([
+      "HOST_COMMAND_PROGRAM_UNRESOLVED",
+    ]);
   });
 });

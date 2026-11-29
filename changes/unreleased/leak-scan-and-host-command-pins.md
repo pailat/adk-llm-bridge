@@ -3,10 +3,12 @@
 - **`scanForLeaks({ secrets, sources, baseline })`** in
   `adk-llm-bridge/agents/results` scans a run's outputs, transcripts and
   changed files, after an agent step and before its gate, for the exact
-  values of its secrets (as is, JSON-escaped and percent-encoded). One
+  values of its secrets (as is, JSON-escaped and percent-encoded with
+  upper- or lowercase hex). One
   Aho-Corasick pass over the UTF-8 bytes, so the time is linear in the
   input whatever the secrets; sources may be streamed as chunks, and
-  per-source and total byte limits bound it. Findings are typed
+  per-source and total byte limits bound it, and at most `maxFindings` hits
+  are kept per source, so memory is bounded too. Findings are typed
   (`LEAK_SCAN_FINDING_CODES`) and hold paths, secret names, lines and
   counts, never a value. A new hit, or a source not read to its end, fails
   closed (`ok: false`) unless `failClosed: false`; a baseline hit is
@@ -22,5 +24,8 @@
   that changed or was removed, and `resolveHostCommand` refuses an unpinned
   or changed command and bad params (a leading `-`, a control character,
   outside the enum, range or format) and returns the argv, cwd and the
-  exact env to spawn with. Codes are in `HOST_COMMAND_ISSUE_CODES`. See
+  exact env to spawn with. With `programPath`, the absolute path the host
+  resolved `argv[0]` to, the command's `argv[0]` is that path and its
+  digest is checked against the pin; it is required for a pinned program
+  run by bare name. Codes are in `HOST_COMMAND_ISSUE_CODES`. See
   [host commands](docs/host-commands.md).

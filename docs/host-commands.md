@@ -62,9 +62,11 @@ const pins = pinHostCommands([{ contract: test }, { contract: lint, program }]);
 const claim = checkHostCommandPins(storedPins, currentEntries);
 if (!claim.ok) refuseClaim(claim.issues);
 
-// On each call.
+// On each call. `bun` is a bare name and the child gets no PATH, so the
+// host resolves it with its own lookup and passes the absolute path.
 const resolved = resolveHostCommand({
   contract: test,
+  programPath: hostWhich("bun"), // such as "/usr/local/bin/bun"
   pins: storedPins,
   params: { path: "tests/billing.test.ts" },
   dirs: { projectRoot, laneWorktree, runDir },
@@ -89,7 +91,17 @@ schema `adk-llm-bridge.host-command-pins/v1`.
 then checks each param: unknown, missing, wrong type, outside the enum,
 range or format, a leading `-` or a control character. A filled element
 that would start with `-` (a negative integer in a leading slot) is
-refused too. No issue message holds a param value.
+refused too. No issue message holds a param value. A param set to
+`undefined` counts as absent, so its default fills it.
+
+The child is spawned with exactly `command.env`, so a bare `argv[0]` is not
+looked up on the host's `PATH` unless `PATH` is in `envNames`. Pass
+`programPath`, the absolute path the host resolved `argv[0]` to: its base
+name must be the bare `argv[0]` (or it must equal an absolute one), it
+becomes `argv[0]` of the command, and when the run pinned a program record
+its file digest is checked against the pin, so the binary spawned is the
+binary pinned. `programPath` is required when the run pinned a program
+record for a bare `argv[0]`.
 
 | Code | When |
 |------|------|
@@ -103,7 +115,8 @@ refused too. No issue message holds a param value.
 | `HOST_COMMAND_REMOVED` | The run pinned a command the host no longer has |
 | `HOST_COMMAND_VERSION_CHANGED` | The contract version changed |
 | `HOST_COMMAND_PIN_CHANGED` | The contract digest changed |
-| `HOST_COMMAND_PROGRAM_CHANGED` | The program's version or digest changed, or only one side has a program record |
+| `HOST_COMMAND_PROGRAM_CHANGED` | The program's version or digest changed, only one side has a program record, or the file at `programPath` no longer has the pinned digest |
+| `HOST_COMMAND_PROGRAM_UNRESOLVED` | `programPath` is missing for a pinned bare program, not absolute, not the contract's program, or unreadable |
 
 The values of `envNames` are the secrets to give
 [`scanForLeaks`](agent-result-schemas.md#post-run-leak-scan) after the step.

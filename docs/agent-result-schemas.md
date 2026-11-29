@@ -231,7 +231,8 @@ if (!scan.ok) stopBeforeGate(scan.findings);
 ```
 
 Each value is searched as is, escaped inside a JSON string and
-percent-encoded, over the UTF-8 bytes of each source. One Aho-Corasick pass
+percent-encoded (with upper- or lowercase hex digits), over the UTF-8 bytes
+of each source. One Aho-Corasick pass
 finds every value at once, so the time is linear in the bytes read, whatever
 the secrets; a source can be passed as chunks, and a value split across
 chunks is still found. Values shorter than `minSecretLength` (8) are not
@@ -247,6 +248,8 @@ secret names, lines and counts, never a value.
 `ok` is `false` when a finding is `high` and `failClosed` is on (the
 default); with `failClosed: false` the findings are the same and `ok` is
 `true`. Findings past `maxFindings` (1,000) are dropped and
-`findingsTruncated` is set; `counts.found` and `counts.known` still count
-every occurrence. More than 256 secrets, a repeated name or a value over
+`findingsTruncated` is set; the scan also keeps at most `maxFindings` hits
+per source while reading, so its memory stays bounded however many times a
+value repeats. `counts.found`, `counts.known` and the gate still cover
+every occurrence, including the dropped ones. More than 256 secrets, a repeated name or a value over
 8 KiB throws `TypeError`.

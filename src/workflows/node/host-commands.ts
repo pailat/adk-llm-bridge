@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { canonicalDigestSync } from "../internal/canonical-hash-node.js";
 import {
   hiddenCharacterProblem,
@@ -132,7 +132,11 @@ export interface HostCommandContract {
  * - `HOST_COMMAND_VERSION_CHANGED`: its contract version changed.
  * - `HOST_COMMAND_PIN_CHANGED`: its contract digest changed.
  * - `HOST_COMMAND_PROGRAM_CHANGED`: its program's version or digest
- *   changed, or one side has a program record and the other not.
+ *   changed, or one side has a program record and the other not, or the
+ *   file at the resolved program path no longer has the pinned digest.
+ * - `HOST_COMMAND_PROGRAM_UNRESOLVED`: the resolved program path is
+ *   missing for a pinned program run by bare name, is not absolute, is not
+ *   the contract's program, or cannot be read.
  *
  * @experimental
  */
@@ -148,6 +152,7 @@ export const HOST_COMMAND_ISSUE_CODES = Object.freeze([
   "HOST_COMMAND_VERSION_CHANGED",
   "HOST_COMMAND_PIN_CHANGED",
   "HOST_COMMAND_PROGRAM_CHANGED",
+  "HOST_COMMAND_PROGRAM_UNRESOLVED",
 ] as const);
 
 /**
@@ -264,6 +269,15 @@ export interface ResolveHostCommandInput {
   readonly contract: HostCommandContract;
   /** The program record as the host has it now. */
   readonly program?: HostCommandProgram;
+  /**
+   * The absolute path the host resolved `argv[0]` to, such as after its own
+   * `PATH` lookup: its base name must be a bare `argv[0]`, or it must equal
+   * an absolute one. It becomes `argv[0]` of the command, so the child does
+   * not look the program up again with the env it gets, and its digest is
+   * checked against the pinned program record. Required when the run
+   * pinned a program record and `argv[0]` is a bare name.
+   */
+  readonly programPath?: string;
   /** The run's pins, as stored when it started. */
   readonly pins: unknown;
   /** The request's params, by name. */
@@ -479,8 +493,11 @@ export function checkHostCommandPins(
  * enum, range or format, and strings with a leading `-` or a control
  * character are refused; defaults are filled. Each `{slot}` is replaced in
  * its own element. The cwd is the run's directory for the symbolic cwd.
- * The env holds only the contract's env names that the host env has. No
- * issue message holds a param value.
+ * The env holds only the contract's env names that the host env has, so
+ * the child does not look a bare program up on the host's `PATH`: pass
+ * `programPath`, which becomes `argv[0]` and whose digest is checked
+ * against the pinned program record. A param set to `undefined` is
+ * absent. No issue message holds a param value.
  *
  * @param input - The contract, the run's pins, the params, the run's
  * directories and the host env.
@@ -536,8 +553,9 @@ export function resolveHostCommand(
     }
   }
   for (const [name, spec] of Object.entries(declared)) {
-    const supplied = Object.hasOwn(request, name);
-    const value = supplied ? request[name] : spec.default;
+    // An own property set to `undefined` is absent, so the default fills it.
+    const requested = Object.hasOwn(request, name) ? request[name] : undefined;
+    const value = requested === undefined ? spec.default : requested;
     if (value === undefined) {
       if (spec.required === true) {
         issues.push(
@@ -571,11 +589,15 @@ export function resolveHostCommand(
     });
   }
   if (issues.length > 0 || cwd === undefined) return { ok: false, issues };
+  const program = programOf(contract, pin, input.programPath);
+  if (typeof program !== "string") return { ok: false, issues: [program] };
 
-  const argv = contract.argv.map((element) =>
-    element.replace(SLOT_PATTERN, (_slot, name: string) =>
-      String(values[name]),
-    ),
+  const argv = contract.argv.map((element, index) =>
+    index === 0
+      ? program
+      : element.replace(SLOT_PATTERN, (_slot, name: string) =>
+          String(values[name]),
+        ),
   );
   for (const [index, element] of argv.entries()) {
     // A negative integer in a slot that starts its element reads as an option.
@@ -1031,6 +1053,63 @@ function pinDrift(
     );
   }
   return issues;
+}
+
+/**
+ * The program to spawn: the host's resolved path when given, checked
+ * against `argv[0]` and, when the run pinned a program record, against its
+ * digest; otherwise `argv[0]` itself.
+ */
+function programOf(
+  contract: HostCommandContract,
+  pin: HostCommandPin,
+  programPath: string | undefined,
+): string | HostCommandIssue {
+  const literal = contract.argv[0] as string;
+  const unresolved = (message: string): HostCommandIssue => ({
+    code: "HOST_COMMAND_PROGRAM_UNRESOLVED",
+    commandId: contract.id,
+    path: "programPath",
+    message,
+  });
+  if (programPath === undefined) {
+    if (pin.program !== undefined && !isAbsolute(literal)) {
+      return unresolved(
+        `${contract.id} pins a program run by bare name; pass the path the host resolved`,
+      );
+    }
+    return literal;
+  }
+  if (
+    typeof programPath !== "string" ||
+    !isAbsolute(programPath) ||
+    hasControlCharacter(programPath)
+  ) {
+    return unresolved("the program path must be absolute");
+  }
+  const matches = isAbsolute(literal)
+    ? programPath === literal
+    : basename(programPath) === literal;
+  if (!matches) {
+    return unresolved(`the program path is not the program of ${contract.id}`);
+  }
+  if (pin.program !== undefined) {
+    let digest: string;
+    try {
+      digest = hostProgramDigest(programPath);
+    } catch {
+      return unresolved(`the program of ${contract.id} cannot be read`);
+    }
+    if (digest !== pin.program.digest) {
+      return {
+        code: "HOST_COMMAND_PROGRAM_CHANGED",
+        commandId: contract.id,
+        path: "programPath",
+        message: `the program file of ${contract.id} changed since the run pinned it`,
+      };
+    }
+  }
+  return programPath;
 }
 
 function cwdOf(cwd: HostCommandCwd, dirs: HostCommandDirs): string | undefined {
