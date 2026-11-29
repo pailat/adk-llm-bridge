@@ -12,7 +12,9 @@
   sub-agent run's cost, scope and session id) and `usage.costUnknown`
   (the agent or a sub-agent ran without a usable cost, or a delegated
   external sub-agent ended without a run report: it threw, was aborted or
-  timed out, or only reported an error), and the ledger adds
+  timed out, or only reported an error; a delegation to a sequential,
+  parallel or loop agent expects a report from every external agent it
+  starts, so one it skipped also closes the budget), and the ledger adds
   each delegated cost in its own scope or closes the budget. A run that
   `ClaudeAgentSdkDriver` refused with `CLAUDE_MAX_BUDGET_INVALID` before it
   started counts as 0, so raising the limit reopens the budget. Nothing is

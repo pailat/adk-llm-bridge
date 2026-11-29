@@ -1,4 +1,9 @@
-import { type Event, InvocationContext, PluginManager } from "@google/adk";
+import {
+  type BaseAgent,
+  type Event,
+  InvocationContext,
+  PluginManager,
+} from "@google/adk";
 import type { Content } from "@google/genai";
 import {
   CACHE_CREATION_METADATA_KEY,
@@ -9,6 +14,7 @@ import {
   AgentInvocationGateway,
   type AgentInvocationResult,
 } from "../runtime/agent-invocation-gateway.js";
+import { describeAgentKind } from "../runtime/agent-kind.js";
 import { parseJson } from "../utils/json.js";
 import {
   ClaudeAgentSdkDriver,
@@ -20,7 +26,7 @@ import {
   EXTERNAL_AGENT_RUN_METADATA_KEY,
   type ExternalAgentRunReport,
 } from "./events.js";
-import { ExternalAgent } from "./external-agent.js";
+import type { ExternalAgent } from "./external-agent.js";
 
 /**
  * Machine-readable classification of a failed {@link AgentRunOutcome}: the
@@ -496,9 +502,9 @@ function usageOf(
 /**
  * The costs of delegated sub-agent runs: every final event of another
  * author with a run report (an external run) or with model usage (a model
- * call), and whether one of them has no usable cost. A delegation to an
- * external agent (or to an agent the tree does not hold) that no run report
- * of that agent follows is unmeasured spend, so it is unknown too.
+ * call), and whether one of them has no usable cost. A delegation that no
+ * run report of each agent it must hear from follows (see
+ * {@link expectedReporters}) is unmeasured spend, so it is unknown too.
  */
 function delegatedCosts(
   agent: ExternalAgent,
@@ -510,8 +516,10 @@ function delegatedCosts(
   const pending = new Map<string, number>();
   for (const event of events) {
     const target = delegationTarget(event);
-    if (target !== undefined && reportsRuns(agent, target)) {
-      pending.set(target, (pending.get(target) ?? 0) + 1);
+    if (target !== undefined) {
+      for (const name of expectedReporters(agent, target)) {
+        pending.set(name, (pending.get(name) ?? 0) + 1);
+      }
     }
     if (
       !event.partial &&
@@ -567,12 +575,32 @@ function delegationTarget(event: Event): string | undefined {
 }
 
 /**
- * Whether a run of `name` ends with a run report: an external agent of the
- * tree, or an agent the tree does not hold (fails closed).
+ * The agents a delegation to `name` must hear a run report from: the target
+ * itself when it is an external agent or one the tree does not hold (fails
+ * closed), else every external agent a composite target starts. A workflow
+ * agent (sequential, parallel, loop...) or a host agent starts its children
+ * with no delegation event of their own, so the walk goes through them and
+ * expects each external agent it meets once. It stops at an `LlmAgent`,
+ * whose transfers are delegation events counted on their own. A child the
+ * composite legitimately skipped (a loop that exits early, a branch not
+ * taken) sends no report either, so it also makes the cost unknown: the
+ * budget fails closed rather than miss a dead child's spend.
  */
-function reportsRuns(agent: ExternalAgent, name: string): boolean {
+function expectedReporters(agent: ExternalAgent, name: string): string[] {
   const target = agent.findAgent(name);
-  return !target || target instanceof ExternalAgent;
+  if (!target || describeAgentKind(target) === "external") return [name];
+  const reporters: string[] = [];
+  const pending = startsChildren(target) ? [...target.subAgents] : [];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    if (describeAgentKind(next) === "external") reporters.push(next.name);
+    else if (startsChildren(next)) pending.push(...next.subAgents);
+  }
+  return reporters;
+}
+
+/** Whether `agent` runs its sub-agents without a delegation event. */
+function startsChildren(agent: BaseAgent): boolean {
+  return describeAgentKind(agent) !== "llm";
 }
 
 function isUsableCost(value: unknown): value is number {

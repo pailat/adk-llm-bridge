@@ -3,6 +3,7 @@
  * own scope, so a spend ledger never counts a run's spend too low.
  */
 import { describe, expect, test } from "bun:test";
+import { type BaseAgent, SequentialAgent } from "@google/adk";
 import {
   ExternalAgent,
   type ExternalAgentEvent,
@@ -31,9 +32,10 @@ function child(completed: Completed): ExternalAgent {
 /** A child whose driver runs `run`, which may end without `completed`. */
 function dyingChild(
   run: () => AsyncGenerator<ExternalAgentEvent>,
+  name = "acme_writer",
 ): ExternalAgent {
   return new ExternalAgent({
-    name: "acme_writer",
+    name,
     provider: CLAUDE_PROVIDER,
     permissions: { mode: "workspace-write", allowNetwork: false },
     driver: { providerId: CLAUDE_PROVIDER.id, run },
@@ -42,7 +44,7 @@ function dyingChild(
 
 function parent(
   completed: Completed,
-  subAgent: ExternalAgent,
+  subAgent: BaseAgent,
   delegations = 1,
 ): ExternalAgent {
   return new ExternalAgent({
@@ -232,6 +234,75 @@ describe("delegated spend", () => {
       prompt: "write",
     });
     expect(outcome.usage.delegated).toBeUndefined();
+    expect(outcome.usage.costUnknown).toBeUndefined();
+  });
+});
+
+/** A pipeline the lead delegates to; its children start with no delegation event. */
+function pipeline(...subAgents: BaseAgent[]): SequentialAgent {
+  return new SequentialAgent({ name: "acme_pipeline", subAgents });
+}
+
+describe("delegated spend through a composite target", () => {
+  test("an external child that dies inside a pipeline makes the cost unknown", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        pipeline(
+          dyingChild(async function* () {
+            yield* [];
+            throw new Error("acme writer crashed");
+          }),
+        ),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.costUsd).toBeCloseTo(0.2, 10);
+    expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("a child that dies after a paid sibling makes the cost unknown", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        pipeline(
+          dyingChild(async function* () {
+            yield { type: "output", content: "drafted" };
+            yield paidChild;
+          }, "acme_draft"),
+          dyingChild(async function* () {
+            yield { type: "error", message: "acme writer failed" };
+          }),
+        ),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.delegated).toEqual([
+      {
+        agentName: "acme_draft",
+        costUsd: 0.1,
+        scope: "run",
+        sessionId: "sdk-acme-child",
+      },
+    ]);
+    expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("a pipeline whose external children all report keeps the cost known", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        pipeline(
+          dyingChild(async function* () {
+            yield { type: "output", content: "drafted" };
+            yield paidChild;
+          }, "acme_draft"),
+          child(paidChild),
+        ),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.delegated).toHaveLength(2);
     expect(outcome.usage.costUnknown).toBeUndefined();
   });
 });
