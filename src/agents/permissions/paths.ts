@@ -13,6 +13,7 @@ import {
   dirname,
   isAbsolute,
   join,
+  parse,
   relative,
   resolve,
   sep,
@@ -50,43 +51,82 @@ const MAX_SYMLINK_HOPS = 40;
  * not exist yet) is followed too, so the result is where a write through it
  * would land. A leading `~` is the home directory.
  *
+ * A `..` in `value` itself is collapsed lexically first, as `path.resolve`
+ * does, because that is how file tools read the path they are given: with
+ * `hop` a symlink, `hop/../x` is the `x` beside `hop`. A `..` inside a
+ * symlink's target is resolved as the kernel does, after the links before
+ * it are followed, since no tool normalizes a target it never sees.
+ *
  * @param value - The path, absolute or relative to `base`.
  * @param base - Directory a relative path is resolved against.
  * @returns The canonical path, or `undefined` when its symlinks cannot be
- * resolved (a loop, or more than 40 links), so a caller can fail closed.
+ * resolved (a loop, more than 40 links, or an entry that cannot be read), so
+ * a caller can fail closed.
  */
 export function canonicalPath(value: string, base: string): string | undefined {
-  let absolute = resolve(base, expandHome(value));
-  for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops++) {
-    const missing: string[] = [];
-    let current = absolute;
-    let target: string | undefined;
-    for (;;) {
-      try {
-        return join(realpathSync.native(current), ...missing.reverse());
-      } catch {
-        target = danglingLinkTarget(current);
-        if (target !== undefined) break;
-        const parent = dirname(current);
-        if (parent === current) {
-          return absolute;
-        }
-        missing.push(basename(current));
-        current = parent;
-      }
+  const physical = physicalPath(resolve(base, expandHome(value)));
+  if (physical === undefined) return undefined;
+  // No symlink is left in `physical`; the real path of its deepest existing
+  // ancestor only brings the case on disk.
+  const missing: string[] = [];
+  let current = physical;
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return physical;
+      missing.push(basename(current));
+      current = parent;
     }
-    absolute = join(resolve(dirname(current), target), ...missing.reverse());
   }
-  return undefined;
 }
 
-/** The target of `path` when it is a symlink (dangling or looping), else `undefined`. */
-function danglingLinkTarget(path: string): string | undefined {
-  try {
-    return lstatSync(path).isSymbolicLink() ? readlinkSync(path) : undefined;
-  } catch {
-    return undefined;
+/** Splits a path into its components, on `/` and, on Windows, `\`. */
+function pathComponents(path: string): string[] {
+  return path.split(sep === "\\" ? /[\\/]/ : "/");
+}
+
+/**
+ * `start` (absolute, with no `..`) with every symlink on the way followed,
+ * component by component, so a `..` from a link's target applies to the
+ * physical parent. A missing component
+ * is kept as is: nothing below it exists, so no link can follow it.
+ */
+function physicalPath(start: string): string | undefined {
+  let current = parse(start).root;
+  const pending = pathComponents(start.slice(current.length));
+  let hops = 0;
+  while (pending.length > 0) {
+    const name = pending.shift() as string;
+    if (name === "" || name === ".") continue;
+    if (name === "..") {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, name);
+    let target: string | undefined;
+    try {
+      target = lstatSync(next).isSymbolicLink()
+        ? readlinkSync(next)
+        : undefined;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+    }
+    if (target === undefined) {
+      current = next;
+      continue;
+    }
+    if (++hops > MAX_SYMLINK_HOPS) return undefined;
+    if (isAbsolute(target)) {
+      current = parse(target).root;
+      pending.unshift(...pathComponents(target.slice(current.length)));
+    } else {
+      pending.unshift(...pathComponents(target));
+    }
   }
+  return current;
 }
 
 /**

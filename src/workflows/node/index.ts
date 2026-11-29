@@ -10,3 +10,4 @@ export {
   NodeGitWorktreeChangeDriver,
   NodeGitWorktreeError,
 } from "./git-worktree-change-driver.js";
+export { createStepWriteRealPath } from "./step-write-real-path.js";

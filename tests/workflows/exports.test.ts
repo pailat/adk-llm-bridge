@@ -195,11 +195,12 @@ describe("workflows public exports", () => {
     expect(name in workflowNode).toBe(false);
   });
 
-  test("./workflows/node exports only the Git worktree driver surface", () => {
+  test("./workflows/node exports only the Git worktree driver surface and the step write resolver", () => {
     expect(Object.keys(workflowNode).sort()).toEqual([
       "FileSystemWorkflowRepositoryMutationLock",
       "NodeGitWorktreeChangeDriver",
       "NodeGitWorktreeError",
+      "createStepWriteRealPath",
     ]);
   });
 

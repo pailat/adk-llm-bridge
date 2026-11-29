@@ -1,9 +1,15 @@
 import {
+  createDeniedPathMatcher,
+  type DeniedPathReason,
+  deniedPathReason,
+  foldPathSegment,
+  STREAM_NAME_PROBLEM,
+  streamNameProblem,
+} from "../../internal/path-fold.js";
+import {
   HIDDEN_CHARACTER_PROBLEM,
-  HIDDEN_CHARACTERS,
   hiddenCharacterProblem,
   traversalAliasProblem,
-  widenedReading,
 } from "../../internal/path-readings.js";
 import { portablePathProblem } from "../../internal/portable-path.js";
 import {
@@ -37,21 +43,6 @@ const PROBLEM_CODES: Readonly<Record<string, RunSpecIssueCode>> = {
 };
 
 /**
- * A segment shaped like a Windows 8.3 short name, such as `GIT~1`,
- * `PROGRA~2` or `ENV~1.TXT`: one to six characters without a dot or a tilde,
- * a tilde and digits, and an optional extension of one to three characters.
- * NTFS can open such a name as an alias of a longer one, and which one
- * depends on the volume, so a pure check cannot tell what it names.
- */
-const SHORT_NAME = /^[^.~]{1,6}~[0-9]{1,6}(?:\.[^.]{1,3})?$/u;
-
-/** Longest name before the extension of an 8.3 short name. */
-const SHORT_NAME_BASE_LENGTH = 8;
-
-/** Most segment names remembered per call, so the memo stays bounded. */
-const MAX_REMEMBERED_SEGMENTS = 4_096;
-
-/**
  * Most units of glob matching work per call: one per name tried against a
  * glob pattern, plus one per pattern part scanned in a full match.
  *
@@ -74,36 +65,6 @@ export const MAX_GLOB_MATCH_WORK =
 /** Reason given for a path with more segments than the hard limit. */
 const SEGMENTS_PROBLEM = `must have at most ${RUN_SPEC_LIMITS.maxPathSegments} segments`;
 
-/** Why a path is denied, or `undefined` when it is not. */
-type DeniedReason = "pattern" | "short name" | "unchecked";
-
-/** Denied patterns prepared once per call. */
-interface DeniedMatcher {
-  /** Folded patterns without `*`, matched by equality. */
-  readonly exact: ReadonlySet<string>;
-  /** Folded patterns with `*`, prepared for matching. */
-  readonly globs: readonly Glob[];
-  /**
-   * Result per segment name already seen in this call, up to
-   * {@link MAX_REMEMBERED_SEGMENTS} names.
-   */
-  readonly seen: Map<string, boolean>;
-  /** Units of glob work left in this call; see {@link MAX_GLOB_MATCH_WORK}. */
-  work: number;
-  /**
-   * Set once a path was reported unchecked: the spec is already rejected, so
-   * later paths skip the patterns and the issue list keeps room for others.
-   */
-  exhausted: boolean;
-}
-
-/** A glob pattern split on `*`, with its longest literal part. */
-interface Glob {
-  readonly parts: readonly string[];
-  /** The longest part: a name without it cannot match. */
-  readonly literal: string;
-}
-
 interface Entry {
   readonly lane: number;
   readonly index: number;
@@ -117,16 +78,20 @@ interface Entry {
  *
  * @remarks
  * Every path must be a canonical portable path below the project root, with
- * at most `RUN_SPEC_LIMITS.maxPathSegments` segments, no segment matching a
+ * at most `RUN_SPEC_LIMITS.maxPathSegments` segments, no `:` (which names an
+ * alternate data stream on Windows), no segment matching a
  * denied pattern and no segment shaped like a Windows 8.3 short name
- * (`GIT~1`), which could alias a denied name. The allowed paths of the lanes
- * must not repeat or nest, ignoring case and Unicode composition. A path is
- * also a traversal when a segment would read as `..` after a host strips
- * trailing dots and spaces, maps compatibility characters (NFKC) or
+ * (`GIT~1`), which could alias a denied name. The allowed paths of the lanes must not
+ * repeat or nest, ignoring case and Unicode compatibility forms (NFKC). A
+ * path is also a traversal when a segment would read as `..` after a host
+ * strips trailing dots and spaces, maps compatibility characters (NFKC) or
  * separator look-alikes to ASCII, or decodes percent escapes. Overlap also
- * ignores what Windows ignores in a name: everything from the first `:` (an
- * alternate data stream) and trailing dots and spaces. Values are never
- * rewritten; those readings are only compared.
+ * ignores trailing dots and spaces, which Windows ignores in a name; a path
+ * with a `:` is refused before the overlap pass, and also reported as denied
+ * when its name without the stream suffix is denied. Values are never
+ * rewritten; those readings are only compared. Names are folded by the
+ * same function as `checkStepWrites`, so a name refused here is refused
+ * after a step too.
  *
  * Cost: sorting is `O(p log p)` for `p` paths. Exact patterns are a set
  * lookup. Glob matching first looks for the longest literal part of each
@@ -146,7 +111,10 @@ export function checkPathRules(
   rules: RunRules,
   issues: RunSpecIssue[],
 ): void {
-  const denied = deniedMatcher(rules.deniedPathPatterns);
+  const denied = createDeniedPathMatcher(
+    rules.deniedPathPatterns,
+    MAX_GLOB_MATCH_WORK,
+  );
   const rootProblem =
     portablePathProblem(spec.projectRoot, {
       canonical: true,
@@ -154,13 +122,14 @@ export function checkPathRules(
     }) ??
     hiddenCharacterProblem(spec.projectRoot) ??
     traversalAliasProblem(spec.projectRoot) ??
+    streamNameProblem(spec.projectRoot) ??
     segmentsProblem(spec.projectRoot);
   if (rootProblem !== undefined) {
     issues.push(problemIssue(["projectRoot"], "projectRoot", rootProblem));
   }
   const rootDenied =
-    rootProblem === undefined || rootProblem === HIDDEN_CHARACTER_PROBLEM
-      ? deniedReason(spec.projectRoot, denied)
+    rootProblem === undefined || hidesName(rootProblem)
+      ? deniedPathReason(spec.projectRoot, denied)
       : undefined;
   if (rootDenied !== undefined) {
     issues.push(deniedIssue(["projectRoot"], "projectRoot", rootDenied));
@@ -174,15 +143,16 @@ export function checkPathRules(
         portablePathProblem(path, { canonical: true }) ??
         hiddenCharacterProblem(path) ??
         traversalAliasProblem(path) ??
+        streamNameProblem(path) ??
         segmentsProblem(path);
       if (problem !== undefined) {
         issues.push(problemIssue(location, "allowed path", problem));
-        // A path that only hides a denied name is reported as both, so the
-        // reader sees that it names a secret file.
-        const hidden =
-          problem === HIDDEN_CHARACTER_PROBLEM
-            ? deniedReason(path, denied)
-            : undefined;
+        // A path that only hides a denied name, behind an invisible
+        // character or a stream suffix, is reported as both, so the reader
+        // sees that it names a secret file.
+        const hidden = hidesName(problem)
+          ? deniedPathReason(path, denied)
+          : undefined;
         if (hidden !== undefined) {
           issues.push(deniedIssue(location, "allowed path", hidden));
         }
@@ -198,7 +168,7 @@ export function checkPathRules(
         );
         return;
       }
-      const reason = deniedReason(path, denied);
+      const reason = deniedPathReason(path, denied);
       if (reason !== undefined) {
         issues.push(deniedIssue(location, "allowed path", reason));
       }
@@ -224,6 +194,16 @@ function problemIssue(
   return runSpecIssue(code, path, `${what} ${problem}`);
 }
 
+/**
+ * Whether a path refused for `problem` can still name a denied entry once
+ * the refused part is dropped: an invisible character or a `:` stream suffix.
+ */
+function hidesName(problem: string): boolean {
+  return (
+    problem === HIDDEN_CHARACTER_PROBLEM || problem === STREAM_NAME_PROBLEM
+  );
+}
+
 /** Reports a path with more segments than `RUN_SPEC_LIMITS.maxPathSegments`. */
 function segmentsProblem(path: string): string | undefined {
   let segments = 1;
@@ -238,7 +218,7 @@ function segmentsProblem(path: string): string | undefined {
 function deniedIssue(
   location: (string | number)[],
   what: string,
-  reason: DeniedReason,
+  reason: DeniedPathReason,
 ): RunSpecIssue {
   return runSpecIssue(
     "RUN_SPEC_PATH_DENIED",
@@ -308,180 +288,10 @@ function laneName(spec: RunSpec, lane: number): string {
 }
 
 /**
- * Case and Unicode composition fold used for every comparison.
- *
- * Upper-casing first maps characters such as U+017F (long s) to their base
- * letter, as case-insensitive file systems do; `toLowerCase` alone would not.
- */
-function fold(value: string): string {
-  return value.normalize("NFC").toUpperCase().toLowerCase();
-}
-
-/**
- * The overlap key of a path: {@link fold}, then each segment as Windows
- * opens it, so `src/api.`, `src/api ` and `src/api::$DATA` all name
- * `src/api`.
- *
- * A segment that would become empty is kept as written.
+ * The overlap key of a path: each segment folded as `checkStepWrites` folds
+ * it ({@link foldPathSegment}), so `src/api.`, `src/API `, `src/api::$DATA`
+ * and fullwidth `src/ａｐｉ` all name `src/api`.
  */
 function overlapFold(path: string): string {
-  return fold(path)
-    .split("/")
-    .map((segment) => windowsName(segment) || segment)
-    .join("/");
-}
-
-/** A segment without its stream suffix and trailing dots and spaces. */
-function windowsName(segment: string): string {
-  const colon = segment.indexOf(":");
-  const name = colon === -1 ? segment : segment.slice(0, colon);
-  return trimDotsAndSpaces(name);
-}
-
-/**
- * A name without trailing dots and spaces.
- *
- * A loop, not `/[. ]+$/`, which backtracks over every run of dots or spaces
- * that does not end the name: quadratic in the run length.
- */
-function trimDotsAndSpaces(name: string): string {
-  let end = name.length;
-  while (end > 0) {
-    const last = name.charCodeAt(end - 1);
-    if (last !== 0x2e && last !== 0x20) break;
-    end -= 1;
-  }
-  return name.slice(0, end);
-}
-
-function deniedMatcher(patterns: readonly string[]): DeniedMatcher {
-  const exact = new Set<string>();
-  const globs: Glob[] = [];
-  for (const pattern of patterns) {
-    const folded = fold(pattern);
-    if (!folded.includes("*")) {
-      exact.add(folded);
-      continue;
-    }
-    const parts = folded.split("*");
-    let literal = "";
-    for (const part of parts) if (part.length > literal.length) literal = part;
-    globs.push({ parts, literal });
-  }
-  return {
-    exact,
-    globs,
-    seen: new Map(),
-    work: MAX_GLOB_MATCH_WORK,
-    exhausted: false,
-  };
-}
-
-/**
- * Tells whether a path is denied: a segment matches a denied pattern, or is
- * shaped like a Windows short name.
- *
- * @remarks
- * Hidden characters are dropped first, as HFS+ does. Everything from the
- * first `:` is dropped (NTFS alternate data streams such as `.env::$DATA`),
- * and so are trailing dots and spaces, because some file systems treat
- * `.env.` and `.env ` as `.env`. The short-name check applies whatever the
- * host's patterns are. Up to {@link MAX_REMEMBERED_SEGMENTS} distinct
- * segment names are remembered per call, so a repeated name is matched once.
- * A segment that cannot be matched within the call's work budget makes the
- * path `"unchecked"`, which is reported as denied; the paths after it skip
- * the patterns, since the spec is already rejected.
- *
- * The path is checked as written and, when it differs, in the widened
- * reading the traversal check uses ({@link widenedReading}), so `src/．git`,
- * `src/。env` and `src/%2eenv` are denied like `src/.git` and `src/.env`.
- */
-function deniedReason(
-  path: string,
-  matcher: DeniedMatcher,
-): DeniedReason | undefined {
-  const visible = path.replace(HIDDEN_CHARACTERS, "");
-  const reason = deniedSegmentsReason(fold(visible).split("/"), matcher);
-  if (reason !== undefined) return reason;
-  const widened = widenedReading(visible).replace(HIDDEN_CHARACTERS, "");
-  if (widened === visible) return undefined;
-  return deniedSegmentsReason(fold(widened).split("/"), matcher);
-}
-
-/** {@link deniedReason} for the folded segments of one reading of a path. */
-function deniedSegmentsReason(
-  segments: readonly string[],
-  matcher: DeniedMatcher,
-): DeniedReason | undefined {
-  const patterns =
-    !matcher.exhausted && (matcher.exact.size > 0 || matcher.globs.length > 0);
-  for (const segment of segments) {
-    if (segment === "" || segment === ".") continue;
-    if (isShortName(segment)) return "short name";
-    if (!patterns) continue;
-    let denied = matcher.seen.get(segment);
-    if (denied === undefined) {
-      denied = segmentDenied(segment, matcher);
-      if (denied === undefined) {
-        matcher.exhausted = true;
-        return "unchecked";
-      }
-      if (matcher.seen.size < MAX_REMEMBERED_SEGMENTS) {
-        matcher.seen.set(segment, denied);
-      }
-    }
-    if (denied) return "pattern";
-  }
-  return undefined;
-}
-
-/** Whether a folded segment, as Windows opens it, looks like an 8.3 short name. */
-function isShortName(segment: string): boolean {
-  const name = windowsName(segment);
-  return (
-    SHORT_NAME.test(name) &&
-    (name.split(".")[0] ?? "").length <= SHORT_NAME_BASE_LENGTH
-  );
-}
-
-/**
- * Whether a folded segment matches a denied pattern, or `undefined` when the
- * glob work budget runs out first.
- */
-function segmentDenied(
-  segment: string,
-  matcher: DeniedMatcher,
-): boolean | undefined {
-  const name = segment.split(":")[0] ?? "";
-  const stripped = trimDotsAndSpaces(name);
-  if (matcher.exact.has(name) || matcher.exact.has(stripped)) return true;
-  const names = stripped === name ? [name] : [name, stripped];
-  for (const glob of matcher.globs) {
-    for (const candidate of names) {
-      matcher.work -= 1;
-      if (matcher.work < 0) return undefined;
-      if (!candidate.includes(glob.literal)) continue;
-      matcher.work -= glob.parts.length;
-      if (matcher.work < 0) return undefined;
-      if (globMatches(glob.parts, candidate)) return true;
-    }
-  }
-  return false;
-}
-
-/** Matches a name against a pattern split on `*`, its only special character. */
-function globMatches(parts: readonly string[], name: string): boolean {
-  const first = parts[0] ?? "";
-  const last = parts[parts.length - 1] ?? "";
-  if (name.length < first.length + last.length) return false;
-  if (!name.startsWith(first) || !name.endsWith(last)) return false;
-  const end = name.length - last.length;
-  let from = first.length;
-  for (let i = 1; i < parts.length - 1; i += 1) {
-    const part = parts[i] ?? "";
-    const at = name.indexOf(part, from);
-    if (at === -1 || at + part.length > end) return false;
-    from = at + part.length;
-  }
-  return true;
+  return path.split("/").map(foldPathSegment).join("/");
 }
