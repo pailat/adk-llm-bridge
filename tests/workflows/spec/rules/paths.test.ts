@@ -501,7 +501,10 @@ describe("RUN_SPEC_PATH_DENIED", () => {
 
   test("denies alternate data stream spellings of a secret", () => {
     for (const bad of [".env::$DATA", ".env:x", "a/.ssh:stream"]) {
-      expect(codes(run(withPaths([bad])))).toEqual(["RUN_SPEC_PATH_DENIED"]);
+      expect(codes(run(withPaths([bad])))).toEqual([
+        "RUN_SPEC_PATH_INVALID",
+        "RUN_SPEC_PATH_DENIED",
+      ]);
     }
   });
 
@@ -733,8 +736,6 @@ describe("RUN_SPEC_PATH_OVERLAP", () => {
     ["a trailing dot", "src/api./v1"],
     ["trailing dots and spaces", "src/api. ./v1"],
     ["a trailing space", "src/api /v1"],
-    ["an NTFS stream suffix", "src/api::$INDEX_ALLOCATION/v1"],
-    ["a named stream", "src/api:stream"],
   ]) {
     test(`flags a path that Windows opens as another lane's path: ${name}`, () => {
       onlyCode(
@@ -758,8 +759,32 @@ describe("RUN_SPEC_PATH_OVERLAP", () => {
     expect(run(spec)).toEqual([]);
   });
 
-  test("keeps a segment that would fold to nothing as written", () => {
-    expect(run(withPaths(["src/:a"], ["src/:b"]))).toEqual([]);
+  for (const [name, path] of [
+    ["an NTFS stream suffix", "src/api::$INDEX_ALLOCATION/v1"],
+    ["a named stream", "src/api:stream"],
+    ["a segment that would fold to nothing", "src/:a"],
+    ["a plain colon", "src/a:b"],
+  ]) {
+    test(`rejects a path with a colon, as the post-step check does: ${name}`, () => {
+      const issues = run(withPaths([path as string]));
+      expect(codes(issues)).toEqual(["RUN_SPEC_PATH_INVALID"]);
+      expect(issues[0]?.path).toEqual(lane0(0));
+      expect(issues[0]?.message).toContain("alternate data stream");
+    });
+  }
+
+  test("leaves paths with a colon out of the overlap pass", () => {
+    expect(codes(run(withPaths(["src/api"], ["src/api:stream"])))).toEqual([
+      "RUN_SPEC_PATH_INVALID",
+    ]);
+  });
+
+  test("rejects a project root with a colon", () => {
+    onlyCode(
+      { ...validSpec(), projectRoot: "packages/a:b" },
+      "RUN_SPEC_PATH_INVALID",
+      ["projectRoot"],
+    );
   });
 
   test("flags paths that differ only in Unicode composition", () => {

@@ -174,6 +174,13 @@ export interface AnthropicStreamAccumulator {
   /** Output tokens accumulated during streaming */
   outputTokens?: number;
 
+  /**
+   * Thinking tokens inside `outputTokens`
+   * (`output_tokens_details.thinking_tokens` of the message_delta), when
+   * reported.
+   */
+  thinkingTokens?: number;
+
   /** Tokens served from the prompt cache (`cache_read_input_tokens`) */
   cacheReadTokens?: number;
 
@@ -214,23 +221,46 @@ export interface AnthropicStreamResult {
  * size is `input + cache_read + cache_creation`. ADK reads `promptTokenCount`
  * for compaction thresholds and tracing, so it must be the full prompt size.
  * `cachedContentTokenCount` keeps the cache-read part separately.
+ *
+ * `output_tokens` is the billed output, thinking included. When Anthropic
+ * reports `output_tokens_details.thinking_tokens`, it becomes
+ * `thoughtsTokenCount` and `candidatesTokenCount` is the rest (visible
+ * output, never below 0), with genai's meaning; otherwise
+ * `candidatesTokenCount` is `output_tokens` whole. `totalTokenCount` is
+ * prompt + `output_tokens` either way.
  */
 function buildUsageMetadata(tokens: {
   input: number;
   output: number;
+  thinking?: number;
   cacheRead?: number;
   cacheCreation?: number;
 }): NonNullable<LlmResponse["usageMetadata"]> {
   const prompt =
     tokens.input + (tokens.cacheRead ?? 0) + (tokens.cacheCreation ?? 0);
+  const thinking = tokens.thinking;
   return {
     promptTokenCount: prompt,
-    candidatesTokenCount: tokens.output,
+    candidatesTokenCount:
+      thinking === undefined
+        ? tokens.output
+        : Math.max(0, tokens.output - thinking),
+    ...(thinking !== undefined ? { thoughtsTokenCount: thinking } : {}),
     totalTokenCount: prompt + tokens.output,
     ...(tokens.cacheRead !== undefined
       ? { cachedContentTokenCount: tokens.cacheRead }
       : {}),
   };
+}
+
+/** `output_tokens_details.thinking_tokens` when it is a reported count. */
+function thinkingTokensOf(usage: {
+  output_tokens_details?: { thinking_tokens?: unknown } | null;
+}): number | undefined {
+  const thinking = usage.output_tokens_details?.thinking_tokens;
+  return typeof thinking === "number" && Number.isFinite(thinking)
+    ? thinking
+    : undefined;
 }
 
 /**
@@ -310,6 +340,7 @@ export function convertAnthropicResponse(
     ? buildUsageMetadata({
         input: message.usage.input_tokens,
         output: message.usage.output_tokens,
+        thinking: thinkingTokensOf(message.usage),
         cacheRead: message.usage.cache_read_input_tokens ?? undefined,
         cacheCreation: message.usage.cache_creation_input_tokens ?? undefined,
       })
@@ -395,6 +426,10 @@ export function convertAnthropicStreamEvent(
       // Capture output tokens from message_delta event
       if (event.usage?.output_tokens) {
         acc.outputTokens = event.usage.output_tokens;
+      }
+      if (event.usage) {
+        const thinking = thinkingTokensOf(event.usage);
+        if (thinking !== undefined) acc.thinkingTokens = thinking;
       }
       if (event.usage?.cache_read_input_tokens != null) {
         acc.cacheReadTokens = event.usage.cache_read_input_tokens;
@@ -578,6 +613,7 @@ export function convertAnthropicStreamEvent(
         ? buildUsageMetadata({
             input: acc.inputTokens ?? 0,
             output: acc.outputTokens ?? 0,
+            thinking: acc.thinkingTokens,
             cacheRead: acc.cacheReadTokens,
             cacheCreation: acc.cacheCreationTokens,
           })
@@ -597,6 +633,7 @@ export function convertAnthropicStreamEvent(
       acc.currentBlockIndex = -1;
       acc.inputTokens = undefined;
       acc.outputTokens = undefined;
+      acc.thinkingTokens = undefined;
       acc.cacheReadTokens = undefined;
       acc.cacheCreationTokens = undefined;
       acc.stopReason = undefined;

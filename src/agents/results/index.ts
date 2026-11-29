@@ -26,3 +26,13 @@ export {
   ReviewResultV1Schema,
   TestsResultV1Schema,
 } from "./schemas.js";
+export type {
+  StepWriteRefusal,
+  StepWriteRefusalCode,
+  StepWritesCheck,
+  StepWritesInput,
+} from "./step-writes.js";
+export {
+  checkStepWrites,
+  STEP_WRITE_REFUSAL_CODES,
+} from "./step-writes.js";

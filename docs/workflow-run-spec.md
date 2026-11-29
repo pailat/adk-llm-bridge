@@ -321,7 +321,7 @@ family order.
 | `RUN_SPEC_PATH_BACKSLASH` | A path contains a backslash |
 | `RUN_SPEC_PATH_NOT_CANONICAL` | A path has an empty segment, a `.` segment or a trailing slash |
 | `RUN_SPEC_PATH_ROOT_NOT_ALLOWED` | A lane's allowed path names the project root itself |
-| `RUN_SPEC_PATH_INVALID` | A path is blank, contains a NUL character, a control, format or other invisible character (such as a newline, a bidi override, a zero-width mark or a byte order mark) or a lone surrogate, has more than `RUN_SPEC_LIMITS.maxPathSegments` (64) segments, is too long once joined to `projectRoot`, or fails the portable path grammar for another reason |
+| `RUN_SPEC_PATH_INVALID` | A path is blank, contains a NUL character, a control, format or other invisible character (such as a newline, a bidi override, a zero-width mark or a byte order mark) or a lone surrogate, contains a `:` (an alternate data stream on Windows), has more than `RUN_SPEC_LIMITS.maxPathSegments` (64) segments, is too long once joined to `projectRoot`, or fails the portable path grammar for another reason |
 | `RUN_SPEC_PATH_DENIED` | A segment of a path, or of `projectRoot`, matches a denied pattern, after invisible characters, an alternate data stream suffix and trailing dots and spaces are dropped; a segment is shaped like a Windows 8.3 short name such as `GIT~1`; or the path could not be matched within the glob matching budget |
 | `RUN_SPEC_PATH_DUPLICATE` | Two allowed paths of one lane are equal, or one contains the other |
 | `RUN_SPEC_PATH_OVERLAP` | Allowed paths of two lanes are equal, or one contains the other |
@@ -409,6 +409,11 @@ that the JSON Schema agrees with.
   Lane titles and QA arguments are counted in code points too.
 - A path has at most `RUN_SPEC_LIMITS.maxPathSegments` (64) segments; a deeper
   path is `RUN_SPEC_PATH_INVALID`.
+- A path, or `projectRoot`, with a `:` is `RUN_SPEC_PATH_INVALID`: Windows
+  reads `a:b` as the alternate data stream `b` of `a`, so the name is not
+  portable, and `checkStepWrites` refuses the same paths after a step. When
+  the name without the stream suffix is denied, as in `.env::$DATA`, the path
+  is also `RUN_SPEC_PATH_DENIED`.
 - Matching against glob patterns (those with `*`) is bounded per call. Each
   name tried against a glob pattern costs one unit; a segment with trailing
   dots or spaces is tried twice, as written and without them. When the
@@ -442,9 +447,8 @@ that the JSON Schema agrees with.
   [What the host must do at run time](#what-the-host-must-do-at-run-time)).
 - Overlap is checked among all allowed paths of all lanes, ignoring case and
   Unicode composition. Each segment is also compared as Windows opens it:
-  the text from the first `:` and trailing dots and spaces are ignored, so
-  `src/api.` and `src/api::$DATA` overlap `src/api`. A segment that would
-  become empty is compared as written. Equal or nested paths overlap. Within one lane the code is
+  trailing dots and spaces are ignored, so `src/api.` overlaps `src/api`.
+  A path with a `:` is refused before this pass. Equal or nested paths overlap. Within one lane the code is
   `RUN_SPEC_PATH_DUPLICATE`; across lanes it is `RUN_SPEC_PATH_OVERLAP`.
 - The library never resolves a path against the file system. A symbolic link
   inside an allowed path can point outside it, so the host must resolve links

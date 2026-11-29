@@ -44,8 +44,16 @@ export interface AgentRunFailureCause {
 export interface AgentRunTokens {
   /** Prompt tokens, cache reads and cache writes included. */
   input: number;
-  /** Tokens the model generated. */
+  /**
+   * Tokens the model generated, reasoning (thinking) included: the visible
+   * output plus `reasoning`, the output the provider bills.
+   */
   output: number;
+  /**
+   * Reasoning tokens, already part of `output`. Absent when no model call of
+   * the run reported them apart (external runtimes report their output whole).
+   */
+  reasoning?: number;
   /** Prompt tokens read from the prompt cache. */
   cacheRead: number;
   /** Prompt tokens written to the prompt cache, when reported. */
@@ -456,9 +464,11 @@ function usageOf(
 }
 
 function gatewayTokens(usage: AgentInvocationResult["usage"]): AgentRunTokens {
+  const reasoning = usage.reasoningOutputTokens;
   return {
     input: usage.promptTokens,
-    output: usage.completionTokens,
+    output: usage.completionTokens + (reasoning ?? 0),
+    ...(reasoning !== undefined ? { reasoning } : {}),
     cacheRead: usage.cachedTokens,
     ...(usage.cacheCreationTokens !== undefined
       ? { cacheCreation: usage.cacheCreationTokens }
@@ -471,11 +481,13 @@ function gatewayTokens(usage: AgentInvocationResult["usage"]): AgentRunTokens {
 function ownTokens(event: Event | undefined): AgentRunTokens {
   const meta = event?.usageMetadata;
   const input = meta?.promptTokenCount ?? 0;
-  const output = meta?.candidatesTokenCount ?? 0;
+  const reasoning = meta?.thoughtsTokenCount;
+  const output = (meta?.candidatesTokenCount ?? 0) + (reasoning ?? 0);
   const written = event?.customMetadata?.[CACHE_CREATION_METADATA_KEY];
   return {
     input,
     output,
+    ...(typeof reasoning === "number" ? { reasoning } : {}),
     cacheRead: meta?.cachedContentTokenCount ?? 0,
     ...(typeof written === "number" ? { cacheCreation: written } : {}),
     total: meta?.totalTokenCount ?? input + output,

@@ -105,7 +105,7 @@ export const RUN_SPEC_ISSUE_FAMILIES = {
   RUN_SPEC_PATH_ROOT_NOT_ALLOWED: "paths",
   /**
    * A path is blank, contains a NUL, control, format or other invisible
-   * character or a lone surrogate, has more than
+   * character, a lone surrogate or a `:`, has more than
    * `RUN_SPEC_LIMITS.maxPathSegments` segments, is too long once joined to
    * `projectRoot`, or fails the portable path grammar for another reason.
    */
