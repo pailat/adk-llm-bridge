@@ -210,6 +210,20 @@ describe("checkStepWrites: real paths", () => {
     symlinkSync("../../.git", join(project, "src", "billing", "repo"));
     symlinkSync("loop-b", join(project, "src", "billing", "loop-a"));
     symlinkSync("loop-a", join(project, "src", "billing", "loop-b"));
+    // A dangling link whose `..` comes after a symlinked hop.
+    mkdirSync(join(root, "outside", "dir"));
+    symlinkSync(
+      join(root, "outside", "dir"),
+      join(project, "src", "billing", "hop"),
+    );
+    symlinkSync("hop/../pwned", join(project, "src", "billing", "chained"));
+    // A dangling relative `..` link under a symlinked parent.
+    mkdirSync(join(root, "outside", "a", "b"), { recursive: true });
+    symlinkSync(
+      join(root, "outside", "a", "b"),
+      join(project, "src", "billing", "nest"),
+    );
+    symlinkSync("../billing-pwned", join(root, "outside", "a", "b", "up"));
     return { root, project };
   }
 
@@ -235,6 +249,8 @@ describe("checkStepWrites: real paths", () => {
     ["a symlink out of the project", "src/billing/escape/x.ts"],
     ["a symlink to an unowned path", "src/billing/docs-link/x.md"],
     ["a symlink loop", "src/billing/loop-a/x.ts"],
+    ["a dangling link through a symlinked hop", "src/billing/chained"],
+    ["a dangling link below a symlinked parent", "src/billing/nest/up"],
   ])("refuses %s", (_name, path) => {
     const { project } = workspace();
     const result = check(project, path);
@@ -265,6 +281,13 @@ describe("checkStepWrites: real paths", () => {
       "STEP_WRITE_REAL_PATH_ESCAPE",
       "STEP_WRITE_REAL_PATH_ESCAPE",
     ]);
+  });
+
+  test("follows a symlinked hop before the `..` after it", () => {
+    const { project } = workspace();
+    const realPath = createStepWriteRealPath(project);
+    expect(realPath("src/billing/hop/../x.ts")).toBeUndefined();
+    expect(realPath("src/billing/missing/../x.ts")).toBe("src/billing/x.ts");
   });
 
   test("reads a leading ~ as a name in the project", () => {

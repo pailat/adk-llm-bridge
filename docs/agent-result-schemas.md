@@ -129,7 +129,7 @@ import { createStepWriteRealPath } from "adk-llm-bridge/workflows/node";
 const check = checkStepWrites({
   owns: lane.allowedPaths,
   claimed: parsed.value.changedPaths,
-  // What the host saw change, such as `git diff --name-only` plus untracked files.
+  // What the host saw change since `base`, the commit recorded before the step.
   actual: changedFiles,
   deniedPathPatterns: rules.deniedPathPatterns,
   realPath: createStepWriteRealPath(projectRoot),
@@ -139,6 +139,24 @@ if (!check.ok) {
 }
 // Refusals with severity "medium" are review findings.
 ```
+
+The check is only as good as `actual`. With git, record the commit before
+the step (`base`) and collect, NUL-separated:
+
+- `git diff --name-only --no-renames -z <base>`: unstaged, staged and
+  committed changes since `base`. `--no-renames` lists both sides of a
+  rename, so a file moved from `src/auth/` into an owned path still reports
+  its removal outside the scope;
+- `git ls-files --others -z`, without `--exclude-standard`: untracked files,
+  ignored ones included, so a write to an ignored `.env` is still seen.
+
+A plain `git diff --name-only` fails open: it misses staged and committed
+changes and, with rename detection on, the source of a rename. Leaving out
+ignored files is a choice to trust the step with them.
+
+`realPath` follows each symlink before a `..` after it, as the kernel does,
+so a dangling link to `hop/../x` where `hop` points outside the project lands
+outside it, not next to `hop`.
 
 Each path, changed or claimed, is checked as `checkChangedPaths` checks it,
 and also:

@@ -23,3 +23,12 @@
   whose allowed paths differ only in a compatibility form, such as
   `src/ﬁles` and `src/files`; before, only canonical composition (NFC) was
   folded for overlap.
+
+### Fixed
+
+- **A dangling symlink with `..` no longer resolves beside the link**: the
+  permission guard's path resolution (and so `createStepWriteRealPath`)
+  expanded a dangling link's target lexically, so `link -> hop/../x`, with
+  `hop` pointing outside, resolved next to `hop` instead of outside. Paths
+  are now walked component by component, each symlink followed before a
+  `..` after it, and an entry that cannot be read fails closed.

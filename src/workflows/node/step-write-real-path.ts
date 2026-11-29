@@ -1,4 +1,4 @@
-import { join, relative, resolve, sep } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { canonicalPath, isUnder } from "../../agents/permissions/paths.js";
 
 /**
@@ -34,7 +34,9 @@ export function createStepWriteRealPath(
     );
   }
   return (path) => {
-    const real = canonicalPath(join(realRoot, path), realRoot);
+    // Concatenated, not joined: `join` would drop `link/..` before the link
+    // is followed.
+    const real = canonicalPath(`${realRoot}${sep}${path}`, realRoot);
     if (real === undefined || !isUnder(real, realRoot)) return undefined;
     const rel = relative(realRoot, real);
     return rel === "" ? "." : rel.split(sep).join("/");

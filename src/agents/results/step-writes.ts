@@ -104,7 +104,12 @@ export interface StepWritesInput {
   readonly claimed: readonly string[];
   /**
    * The files the host saw change during the step, relative to the project
-   * root, such as `git diff --name-only` plus untracked files.
+   * root. With git, record the commit before the step and list
+   * `git diff --name-only --no-renames -z <base>` (staged, unstaged and
+   * committed changes, both sides of a rename) plus
+   * `git ls-files --others -z` without `--exclude-standard` (untracked files,
+   * ignored ones included). A plain `git diff --name-only` misses staged and
+   * committed changes and the source of a rename, so it fails open.
    */
   readonly actual: readonly string[];
   /**
