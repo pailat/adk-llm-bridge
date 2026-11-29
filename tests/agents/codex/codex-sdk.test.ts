@@ -18,7 +18,7 @@ import {
 } from "../../../src/agents/driver/codex-sdk.js";
 import { CODEX_PROVIDER } from "../../../src/agents/provider/schema.js";
 import { withHermeticCodexEnv } from "../../helpers/env.js";
-import { resolveBridgeToSource } from "../../helpers/example-modules.js";
+import { resolveBridgeToSource } from "../../helpers/example-modules/index.js";
 import { withDeadline } from "../helpers.js";
 
 // The driver cannot turn off the host MCP servers of an injected sdk client,

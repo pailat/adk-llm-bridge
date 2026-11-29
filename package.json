@@ -91,6 +91,7 @@
   "scripts": {
     "build": "bunup && bun scripts/fix-dts-private.ts",
     "test": "bun test",
+    "test:after-build": "bun test ./tests/agents/codex/codex-sdk.test.ts ./tests/agents/examples-paths-policy.test.ts ./tests/helpers/example-modules.test.ts ./tests/helpers/hermetic-codex-env.test.ts",
     "typecheck": "bunx tsc --noEmit",
     "typecheck:all": "bunx tsc --noEmit -p tsconfig.test.json",
     "typecheck:conformance": "bunx tsc --noEmit --ignoreConfig --skipLibCheck --target ESNext --module NodeNext --moduleResolution NodeNext --esModuleInterop --types bun scripts/conformance/run-runtime.ts",
@@ -105,7 +106,7 @@
     "check:dist": "bun scripts/check-export-docs.ts && bun scripts/fix-dts-private.ts --check && bun scripts/check-dts-extensions.ts && bun scripts/check-dist-permissions.ts && bun scripts/check-dist-entries.ts && bun scripts/check-dist-notices.ts",
     "check:fix": "biome check --write .",
     "lint:publish": "publint --strict && attw --pack --profile esm-only",
-    "ci": "bun run typecheck:all && bun run typecheck:conformance && bun run check && bun run check:comments && bun run check:links && bun test && bun run build && bun run check:dist && bun run check:compat:nodenext && bun run lint:publish",
+    "ci": "bun run typecheck:all && bun run typecheck:conformance && bun run check && bun run check:comments && bun run check:links && bun test && bun run build && bun run test:after-build && bun run check:dist && bun run check:compat:nodenext && bun run lint:publish",
     "prepublishOnly": "bun run check:comments && bun run build && bun run check:dist && bun run lint:publish",
     "check:compat:nodenext": "bunx tsc -p tests/compat/nodenext-consumer/tsconfig.json",
     "check:examples": "scripts/check-examples.sh",

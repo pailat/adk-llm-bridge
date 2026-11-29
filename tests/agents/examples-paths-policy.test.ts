@@ -14,7 +14,7 @@ import {
   type ExternalAgentPermissionPolicy,
 } from "../../src/agents/index.js";
 import { withHermeticCodexEnv } from "../helpers/env.js";
-import { resolveBridgeToSource } from "../helpers/example-modules.js";
+import { resolveBridgeToSource } from "../helpers/example-modules/index.js";
 
 resolveBridgeToSource();
 
