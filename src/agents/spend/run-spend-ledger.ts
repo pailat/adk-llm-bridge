@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { CLAUDE_MAX_BUDGET_INVALID } from "../driver/claude-run-caps.js";
 import type { AgentRunOutcome } from "../run-once.js";
 
 /** The run's budget is missing, zero, negative or not a finite number. */
@@ -56,7 +57,7 @@ export interface RunSpendState {
   runId: string;
   /** US dollars counted against the run's budget. */
   spentUsd: number;
-  /** Agent runs recorded with no usable cost. Any value above 0 stops the budget. */
+  /** Recorded entries with no usable cost (their own or a delegated one). Any value above 0 stops the budget. */
   unknownCostRuns: number;
   /** Per runtime session, the last `"session"`-scoped total recorded. */
   sessions: readonly RunSpendSessionTotal[];
@@ -97,23 +98,82 @@ export interface RunSpendEntry {
   scope?: "run" | "session";
   /** The runtime session the agent run used, when the driver reported it. */
   sessionId?: string;
+  /**
+   * What the sub-agents the run delegated to cost, each in its own scope
+   * (see `AgentRunUsage.delegated`). Under a `"run"`-scoped (or unscoped)
+   * `costUsd`, which already sums the run-scoped ones, only the
+   * `"session"`-scoped ones are added; under a `"session"`-scoped
+   * `costUsd`, all are. One without a usable cost makes the spend unknown.
+   */
+  delegated?: readonly RunSpendDelegatedEntry[];
+  /**
+   * `true` when a run the entry covers reported no usable cost
+   * (`AgentRunUsage.costUnknown`): the spend is then unknown, whatever
+   * `costUsd` says.
+   */
+  costUnknown?: boolean;
+}
+
+/** What one delegated sub-agent run cost; see {@link RunSpendEntry.delegated}. */
+export interface RunSpendDelegatedEntry {
+  /** US dollars, in `scope`. Missing or not a finite number at or above 0 makes the spend unknown. */
+  costUsd?: number;
+  /** `"session"` for its runtime session's total so far, `"run"` or absent for this run only. */
+  scope?: "run" | "session";
+  /** Its runtime session, when reported. */
+  sessionId?: string;
 }
 
 /**
  * Reads the {@link RunSpendEntry} of a {@link runExternalAgentOnce} result.
  *
- * @param outcome - The result, or any value with its `usage` and `sessionId`.
- * @returns The cost, its scope and the session id that were reported.
+ * @remarks
+ * A run that `ClaudeAgentSdkDriver` refused with `CLAUDE_MAX_BUDGET_INVALID`
+ * and that reported no cost, turns, tokens or sub-agent runs never started,
+ * so it is read as a cost of 0: recording it does not close the budget for
+ * good, and raising the limit opens it again.
+ *
+ * @param outcome - The result, or any value with its `usage`, `sessionId`
+ * and `cause`.
+ * @returns The cost, its scope, the session id and the delegated costs that
+ * were reported.
  */
 export function runSpendEntryOf(
-  outcome: Pick<AgentRunOutcome, "usage" | "sessionId">,
+  outcome: Pick<AgentRunOutcome, "usage" | "sessionId"> &
+    Partial<Pick<AgentRunOutcome, "cause">>,
 ): RunSpendEntry {
+  const { usage } = outcome;
+  if (refusedBeforeStart(outcome)) return { costUsd: 0, scope: "run" };
   const entry: RunSpendEntry = {};
-  if (outcome.usage.costUsd !== undefined)
-    entry.costUsd = outcome.usage.costUsd;
-  if (outcome.usage.scope !== undefined) entry.scope = outcome.usage.scope;
+  if (usage.costUsd !== undefined) entry.costUsd = usage.costUsd;
+  if (usage.scope !== undefined) entry.scope = usage.scope;
   if (outcome.sessionId !== undefined) entry.sessionId = outcome.sessionId;
+  if (usage.delegated !== undefined && usage.delegated.length > 0) {
+    entry.delegated = usage.delegated.map(({ costUsd, scope, sessionId }) => ({
+      ...(costUsd !== undefined ? { costUsd } : {}),
+      ...(scope !== undefined ? { scope } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    }));
+  }
+  if (usage.costUnknown === true) entry.costUnknown = true;
   return entry;
+}
+
+/** A budget refusal with nothing reported: the run never called `query()`. */
+function refusedBeforeStart(
+  outcome: Pick<AgentRunOutcome, "usage"> &
+    Partial<Pick<AgentRunOutcome, "cause">>,
+): boolean {
+  const { usage } = outcome;
+  return (
+    outcome.cause?.code === CLAUDE_MAX_BUDGET_INVALID &&
+    usage.costUsd === undefined &&
+    usage.turns === undefined &&
+    (usage.delegated?.length ?? 0) === 0 &&
+    usage.tokens.total === 0 &&
+    usage.tokens.input === 0 &&
+    usage.tokens.output === 0
+  );
 }
 
 /** Options of {@link RunSpendLedger.open}. */
@@ -142,11 +202,19 @@ export interface RunSpendLedgerOptions {
  * session total after run-scoped rounds of the same session counts those
  * rounds again: the ledger may count too much, never too little.
  *
+ * Sub-agents the run delegated to are counted from the entry's `delegated`
+ * costs, each in its own scope; one that reported no usable cost, or a
+ * parent that reported none of its own, makes the spend unknown. A run
+ * refused by its budget before it started counts as 0 (see
+ * {@link runSpendEntryOf}).
+ *
  * The budget fails closed: {@link RunSpendLedger.remainingUsd} throws when
  * the budget is spent, when any agent run reported no usable cost, and when
  * the store failed. Pass {@link RunSpendLedger.maxBudgetUsd} as a
  * `ClaudeAgentSdkDriver` `maxBudgetUsd` so each Claude run gets what is left
- * and a run that should not start does not.
+ * and a run that should not start does not. Nothing is reserved: Claude runs
+ * that start in parallel each get the whole remaining budget, so together
+ * they can spend more than it. Run them one after another to hold the limit.
  *
  * One ledger per run at a time: two processes writing the same run lose
  * each other's records.
@@ -309,11 +377,26 @@ export class RunSpendLedger {
   }
 
   #apply(entry: RunSpendEntry): void {
-    const cost = entry.costUsd;
-    if (!isNonNegativeFinite(cost)) {
-      this.#unknownCostRuns += 1;
-      return;
+    let unknown = entry.costUnknown === true;
+    if (isNonNegativeFinite(entry.costUsd)) {
+      this.#add(entry.costUsd, entry);
+    } else {
+      unknown = true;
     }
+    for (const delegated of entry.delegated ?? []) {
+      if (!isNonNegativeFinite(delegated.costUsd)) {
+        unknown = true;
+        continue;
+      }
+      // A run-scoped parent cost already sums its run-scoped sub-agents.
+      if (entry.scope !== "session" && delegated.scope !== "session") continue;
+      this.#add(delegated.costUsd, delegated);
+    }
+    if (unknown) this.#unknownCostRuns += 1;
+  }
+
+  /** Adds one known cost in its scope. */
+  #add(cost: number, entry: RunSpendDelegatedEntry): void {
     const sessionId =
       typeof entry.sessionId === "string" && entry.sessionId.length > 0
         ? entry.sessionId

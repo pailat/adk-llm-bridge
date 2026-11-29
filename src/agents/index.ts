@@ -200,6 +200,7 @@ export type {
   ExternalAgentProviderId,
 } from "./provider/schema.js";
 export type {
+  AgentRunDelegatedCost,
   AgentRunErrorKind,
   AgentRunFailureCause,
   AgentRunOutcome,
@@ -230,6 +231,7 @@ export type {
 } from "./session-store/types.js";
 export type {
   FileSystemRunSpendStoreOptions,
+  RunSpendDelegatedEntry,
   RunSpendEntry,
   RunSpendErrorCode,
   RunSpendLedgerOptions,

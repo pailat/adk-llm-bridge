@@ -1,6 +1,9 @@
 import { type Event, InvocationContext, PluginManager } from "@google/adk";
 import type { Content } from "@google/genai";
-import { CACHE_CREATION_METADATA_KEY } from "../converters/cache-usage.js";
+import {
+  CACHE_CREATION_METADATA_KEY,
+  COST_METADATA_KEY,
+} from "../converters/cache-usage.js";
 import {
   type AgentInvocationErrorKind,
   AgentInvocationGateway,
@@ -77,6 +80,33 @@ export interface AgentRunUsage {
    * `"run"` when they cover this run only. Absent when the driver did not say.
    */
   scope?: "run" | "session";
+  /**
+   * One entry per run of a delegated sub-agent that reported a run report or
+   * a cost, in event order, nested sub-agents included. Each is in its own
+   * scope: with the agent's scope `"run"` (or none), `costUsd` above already
+   * sums the run-scoped ones, never the session-scoped ones; with scope
+   * `"session"` it holds none of them. Absent when no sub-agent reported.
+   */
+  delegated?: readonly AgentRunDelegatedCost[];
+  /**
+   * `true` when a run this outcome covers reported no usable cost: the
+   * agent's own (even when `costUsd` holds its sub-agents' costs), a
+   * delegated external run, or a delegated model call. A spend ledger must
+   * then treat the spend as unknown. Absent otherwise.
+   */
+  costUnknown?: true;
+}
+
+/** What one delegated sub-agent run cost; see {@link AgentRunUsage.delegated}. */
+export interface AgentRunDelegatedCost {
+  /** The sub-agent that ran. */
+  agentName: string;
+  /** US dollars it reported, in `scope`. Absent when it reported none. */
+  costUsd?: number;
+  /** `"session"` for its runtime session's total so far, `"run"` for this run only. Absent when not said. */
+  scope?: "run" | "session";
+  /** Its runtime session, when reported. */
+  sessionId?: string;
 }
 
 /** Result of {@link runExternalAgentOnce}; failures are reported, not thrown. */
@@ -259,7 +289,7 @@ function toOutcome(
   const text = answer?.text ?? "";
   const base: AgentRunOutcome = {
     text,
-    usage: usageOf(result, own),
+    usage: usageOf(agent, result, own),
     ...(sessionId ? { sessionId } : {}),
   };
   if (result.error && !recovered(result, report, answer)) {
@@ -438,6 +468,7 @@ function recovered(
 }
 
 function usageOf(
+  agent: ExternalAgent,
   result: AgentInvocationResult,
   { report, event }: OwnRunReport,
 ): AgentRunUsage {
@@ -447,12 +478,57 @@ function usageOf(
   // "session" both are the agent's own report, as one scope.
   const session = report.scope === "session";
   const costUsd = session ? report.costUsd : usage.costUsd;
+  const { delegated, unknown } = delegatedCosts(agent, result.events);
   return {
     ...(costUsd !== undefined ? { costUsd } : {}),
     ...(report.turns !== undefined ? { turns: report.turns } : {}),
     tokens: session ? ownTokens(event) : gatewayTokens(usage),
     ...(report.scope ? { scope: report.scope } : {}),
+    ...(delegated.length > 0 ? { delegated } : {}),
+    ...(unknown || !isUsableCost(report.costUsd)
+      ? { costUnknown: true as const }
+      : {}),
   };
+}
+
+/**
+ * The costs of delegated sub-agent runs: every final event of another
+ * author with a run report (an external run) or with model usage (a model
+ * call), and whether one of them has no usable cost.
+ */
+function delegatedCosts(
+  agent: ExternalAgent,
+  events: readonly Event[],
+): { delegated: AgentRunDelegatedCost[]; unknown: boolean } {
+  const delegated: AgentRunDelegatedCost[] = [];
+  let unknown = false;
+  for (const event of events) {
+    if (event.partial || !event.author || event.author === agent.name) {
+      continue;
+    }
+    const value = event.customMetadata?.[EXTERNAL_AGENT_RUN_METADATA_KEY];
+    const cost = event.customMetadata?.[COST_METADATA_KEY];
+    if (value && typeof value === "object") {
+      const report = value as ExternalAgentRunReport;
+      if (!isUsableCost(report.costUsd)) unknown = true;
+      delegated.push({
+        agentName: event.author,
+        ...(isUsableCost(report.costUsd) ? { costUsd: report.costUsd } : {}),
+        ...(report.scope ? { scope: report.scope } : {}),
+        ...(report.sessionId ? { sessionId: report.sessionId } : {}),
+      });
+    } else if (isUsableCost(cost)) {
+      delegated.push({ agentName: event.author, costUsd: cost, scope: "run" });
+    } else if (event.usageMetadata) {
+      // A model call that reported tokens but no cost.
+      unknown = true;
+    }
+  }
+  return { delegated, unknown };
+}
+
+function isUsableCost(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function gatewayTokens(usage: AgentInvocationResult["usage"]): AgentRunTokens {

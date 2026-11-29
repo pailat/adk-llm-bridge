@@ -371,3 +371,149 @@ test("./agents exports the spend ledger", () => {
 function emptyTokens(): agents.AgentRunUsage["tokens"] {
   return { input: 0, output: 0, cacheRead: 0, total: 0 };
 }
+
+describe("RunSpendLedger delegated spend", () => {
+  async function fresh(limitUsd = 10): Promise<RunSpendLedger> {
+    return RunSpendLedger.open({
+      runId: "acme-run-delegated",
+      store: new InMemoryRunSpendStore(),
+      limitUsd,
+    });
+  }
+
+  test("a session-scoped parent adds its paid child's run cost", async () => {
+    const ledger = await fresh();
+    await ledger.record(
+      runSpendEntryOf({
+        usage: {
+          costUsd: 0.2,
+          scope: "session",
+          tokens: emptyTokens(),
+          delegated: [
+            {
+              agentName: "acme_writer",
+              costUsd: 0.1,
+              scope: "run",
+              sessionId: "sdk-acme-child",
+            },
+          ],
+        },
+        sessionId: "sdk-acme-lead",
+      }),
+    );
+    expect(ledger.spentUsd).toBeCloseTo(0.3, 10);
+  });
+
+  test("a run-scoped parent adds a session-scoped child by its delta", async () => {
+    const ledger = await fresh();
+    const round = (childTotal: number) =>
+      runSpendEntryOf({
+        // The gateway already summed the run-scoped child below.
+        usage: {
+          costUsd: 0.25,
+          scope: "run",
+          tokens: emptyTokens(),
+          delegated: [
+            { agentName: "acme_reader", costUsd: 0.05, scope: "run" },
+            {
+              agentName: "acme_writer",
+              costUsd: childTotal,
+              scope: "session",
+              sessionId: "sdk-acme-child",
+            },
+          ],
+        },
+      });
+    await ledger.record(round(0.4));
+    expect(ledger.spentUsd).toBeCloseTo(0.65, 10);
+    await ledger.record(round(0.6));
+    expect(ledger.spentUsd).toBeCloseTo(0.65 + 0.25 + 0.2, 10);
+  });
+
+  test("a cost-less child closes the budget", async () => {
+    const ledger = await fresh();
+    await ledger.record(
+      runSpendEntryOf({
+        usage: {
+          costUsd: 0.2,
+          scope: "run",
+          tokens: emptyTokens(),
+          delegated: [{ agentName: "acme_writer", sessionId: "c1" }],
+          costUnknown: true,
+        },
+      }),
+    );
+    expect(await codeOf(() => ledger.remainingUsd())).toBe(
+      "SPEND_COST_UNKNOWN",
+    );
+  });
+
+  test("a delegated entry without a cost is unknown even without the flag", async () => {
+    const ledger = await fresh();
+    await ledger.record({
+      costUsd: 0.2,
+      scope: "run",
+      delegated: [{ scope: "session", sessionId: "c1" }],
+    });
+    expect(await codeOf(() => ledger.remainingUsd())).toBe(
+      "SPEND_COST_UNKNOWN",
+    );
+  });
+});
+
+describe("RunSpendLedger refused runs", () => {
+  const refused = {
+    usage: { tokens: emptyTokens(), costUnknown: true as const },
+    errorKind: "agent-error" as const,
+    cause: {
+      message: "ClaudeAgentSdkDriver: budget. The run did not start.",
+      code: agents.CLAUDE_MAX_BUDGET_INVALID,
+    },
+  };
+
+  test("a run refused by its budget counts as zero spend", () => {
+    expect(runSpendEntryOf(refused)).toEqual({ costUsd: 0, scope: "run" });
+  });
+
+  test("a refused run with usage is not zero", () => {
+    expect(
+      runSpendEntryOf({
+        ...refused,
+        usage: { ...refused.usage, tokens: { ...emptyTokens(), total: 3 } },
+      }).costUsd,
+    ).toBeUndefined();
+  });
+
+  test("raising the limit reopens a budget after a refused run", async () => {
+    const store = new InMemoryRunSpendStore();
+    const ledger = await RunSpendLedger.open({
+      runId: "acme-run-refused",
+      store,
+      limitUsd: 1,
+    });
+    await ledger.record({ costUsd: 1, scope: "run" });
+    const agent = new agents.ClaudeAgent({
+      name: "acme_coder",
+      driverOptions: {
+        maxBudgetUsd: ledger.maxBudgetUsd(),
+        sdk: {
+          query: () => {
+            throw new Error("query must not be called");
+          },
+        },
+      },
+    });
+    const outcome = await agents.runExternalAgentOnce(agent, {
+      prompt: "go",
+    });
+    expect(outcome.cause?.code).toBe(agents.CLAUDE_MAX_BUDGET_INVALID);
+    await ledger.record(runSpendEntryOf(outcome));
+
+    const raised = await RunSpendLedger.open({
+      runId: "acme-run-refused",
+      store,
+      limitUsd: 3,
+    });
+    expect(raised.remainingUsd()).toBeCloseTo(2);
+  });
+});
