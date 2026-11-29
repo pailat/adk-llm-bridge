@@ -228,12 +228,18 @@ function preThenAsk(options: { store?: WorkflowCheckpointStore } = {}) {
   return { pre, ask, workflow };
 }
 
-async function session(agent: BaseAgent) {
+/**
+ * One session of a Runner rooted at `agent`. A resumable app has the Runner
+ * hand an answer to the agent that made the call, as `@google/adk` after
+ * 2.5.0 does in every app.
+ */
+async function session(agent: BaseAgent, { resumable = false } = {}) {
   const sessions = new InMemorySessionService();
   const runner = new Runner({
     appName: "app",
     agent,
     sessionService: sessions,
+    ...(resumable ? { resumabilityConfig: { isResumable: true } } : {}),
   });
   const { id } = await sessions.createSession({ appName: "app", userId: "u" });
   return async (message: Content) => {
@@ -307,33 +313,39 @@ describe("turns while a run waits (default execution id)", () => {
     expect(ask.calls).toBe(1);
   });
 
-  test("the matching answer resumes exactly once, then a new turn starts a fresh run", async () => {
-    const { pre, ask, workflow } = preThenAsk();
-    const turn = await session(workflow);
-    const first = await turn(START);
-    const waitingId = workflowEvents(first.events).at(-1)?.executionId;
+  test.each([
+    ["non-resumable", false],
+    ["resumable", true],
+  ])(
+    "the matching answer resumes exactly once, then a new turn starts a fresh run (%s)",
+    async (_, resumable) => {
+      const { pre, ask, workflow } = preThenAsk();
+      const turn = await session(workflow, { resumable });
+      const first = await turn(START);
+      const waitingId = workflowEvents(first.events).at(-1)?.executionId;
 
-    const resumed = await turn(answer("ask-ask"));
-    expect(resumed.error).toBeUndefined();
-    expect(
-      types(resumed.events).filter((t) => t === "workflow_completed"),
-    ).toHaveLength(1);
-    expect(ask.calls).toBe(2);
-    expect(pre.calls).toBe(1);
+      const resumed = await turn(answer("ask-ask"));
+      expect(resumed.error).toBeUndefined();
+      expect(
+        types(resumed.events).filter((t) => t === "workflow_completed"),
+      ).toHaveLength(1);
+      expect(ask.calls).toBe(2);
+      expect(pre.calls).toBe(1);
 
-    const again = await turn(answer("ask-ask"));
-    // A stale answer still names the completed run: it is rejected and never
-    // reaches an agent.
-    expect(again.error?.code).toBe("WORKFLOW_INPUT_MISMATCH");
-    expect(types(again.events)).not.toContain("workflow_started");
-    expect(ask.calls).toBe(2);
+      const again = await turn(answer("ask-ask"));
+      // A stale answer still names the completed run: it is rejected and never
+      // reaches an agent.
+      expect(again.error?.code).toBe("WORKFLOW_INPUT_MISMATCH");
+      expect(types(again.events)).not.toContain("workflow_started");
+      expect(ask.calls).toBe(2);
 
-    const fresh = await turn({ role: "user", parts: [{ text: "next" }] });
-    expect(fresh.error).toBeUndefined();
-    expect(types(fresh.events)).toContain("workflow_started");
-    expect(workflowEvents(fresh.events)[0]?.executionId).not.toBe(waitingId);
-    expect(pre.calls).toBe(2);
-  });
+      const fresh = await turn({ role: "user", parts: [{ text: "next" }] });
+      expect(fresh.error).toBeUndefined();
+      expect(types(fresh.events)).toContain("workflow_started");
+      expect(workflowEvents(fresh.events)[0]?.executionId).not.toBe(waitingId);
+      expect(pre.calls).toBe(2);
+    },
+  );
 
   test("a cancelled waiting run is not reused", async () => {
     const store = new KeyedStore();
@@ -438,49 +450,55 @@ describe("turns while a run waits (default execution id)", () => {
 });
 
 describe("long-running tool calls of an LlmAgent-shaped step", () => {
-  test("call + pending response + trailing text waits, and the answer resumes it", async () => {
-    const real = new LongRunningLlmLikeAgent();
-    const workflow = new WorkflowAgent({
-      name: "wf",
-      subAgents: [real],
-      definition: defineWorkflow({
-        id: "lro",
-        version: "1",
-        handler: async (ctx) =>
-          (
-            await ctx.run({
-              id: "real",
-              agentName: "real",
-              input: ctx.inputText,
-            })
-          ).output,
-      }),
-    });
-    const turn = await session(workflow);
+  test.each([
+    ["non-resumable", false],
+    ["resumable", true],
+  ])(
+    "call + pending response + trailing text waits, and the answer resumes it (%s)",
+    async (_, resumable) => {
+      const real = new LongRunningLlmLikeAgent();
+      const workflow = new WorkflowAgent({
+        name: "wf",
+        subAgents: [real],
+        definition: defineWorkflow({
+          id: "lro",
+          version: "1",
+          handler: async (ctx) =>
+            (
+              await ctx.run({
+                id: "real",
+                agentName: "real",
+                input: ctx.inputText,
+              })
+            ).output,
+        }),
+      });
+      const turn = await session(workflow, { resumable });
 
-    const first = await turn(START);
+      const first = await turn(START);
 
-    expect(first.error).toBeUndefined();
-    const waiting = first.events
-      .map((event) => workflowEventOf(event))
-      .find((event) => event?.type === "step_waiting");
-    expect(waiting).toMatchObject({
-      kind: "long-running",
-      functionCallIds: ["lro-1"],
-    });
-    expect(types(first.events).at(-1)).toBe("workflow_waiting");
-    expect(types(first.events)).not.toContain("workflow_completed");
+      expect(first.error).toBeUndefined();
+      const waiting = first.events
+        .map((event) => workflowEventOf(event))
+        .find((event) => event?.type === "step_waiting");
+      expect(waiting).toMatchObject({
+        kind: "long-running",
+        functionCallIds: ["lro-1"],
+      });
+      expect(types(first.events).at(-1)).toBe("workflow_waiting");
+      expect(types(first.events)).not.toContain("workflow_completed");
 
-    const second = await turn(answer("lro-1", "ask_human"));
+      const second = await turn(answer("lro-1", "ask_human"));
 
-    expect(second.error).toBeUndefined();
-    expect(types(second.events)).toContain("workflow_completed");
-    expect(types(second.events)).not.toContain("step_waiting");
-    expect(
-      second.events.find((event) => event.output !== undefined)?.output,
-    ).toBe("DONE");
-    expect(real.calls).toBe(2);
-  });
+      expect(second.error).toBeUndefined();
+      expect(types(second.events)).toContain("workflow_completed");
+      expect(types(second.events)).not.toContain("step_waiting");
+      expect(
+        second.events.find((event) => event.output !== undefined)?.output,
+      ).toBe("DONE");
+      expect(real.calls).toBe(2);
+    },
+  );
 });
 
 /** Events of a turn that are not workflow lifecycle events. */
@@ -588,76 +606,82 @@ describe("re-entering a waiting step emits nothing the model sees twice", () => 
     ).toBe(false);
   });
 
-  test("a later run of the step sees the long-running call id once in model history", async () => {
-    const requests: LlmRequest[] = [];
-    const model = new (class extends BaseLlm {
-      constructor() {
-        super({ model: "fake-history" });
-      }
-      async *generateContentAsync(
-        request: LlmRequest,
-      ): AsyncGenerator<LlmResponse, void> {
-        requests.push(structuredClone(request.contents) as never);
-        yield requests.length === 1
-          ? {
-              content: {
-                role: "model",
-                parts: [
-                  {
-                    functionCall: {
-                      id: "lro-1",
-                      name: "ask_human",
-                      args: { question: "ok?" },
+  test.each([
+    ["non-resumable", false],
+    ["resumable", true],
+  ])(
+    "a later run of the step sees the long-running call id once in model history (%s)",
+    async (_, resumable) => {
+      const requests: LlmRequest[] = [];
+      const model = new (class extends BaseLlm {
+        constructor() {
+          super({ model: "fake-history" });
+        }
+        async *generateContentAsync(
+          request: LlmRequest,
+        ): AsyncGenerator<LlmResponse, void> {
+          requests.push(structuredClone(request.contents) as never);
+          yield requests.length === 1
+            ? {
+                content: {
+                  role: "model",
+                  parts: [
+                    {
+                      functionCall: {
+                        id: "lro-1",
+                        name: "ask_human",
+                        args: { question: "ok?" },
+                      },
                     },
-                  },
-                ],
-              },
-            }
-          : { content: { role: "model", parts: [{ text: "DONE" }] } };
-      }
-      async connect(): Promise<BaseLlmConnection> {
-        throw new Error("not implemented");
-      }
-    })();
-    const agent = new LlmAgent({
-      name: "real",
-      model,
-      tools: [
-        new LongRunningFunctionTool({
-          name: "ask_human",
-          description: "Ask a human.",
-          parameters: z.object({ question: z.string() }),
-          execute: async () => ({ status: "pending" }),
-        }),
-      ],
-    });
-    const turn = await session(singleStep(agent));
+                  ],
+                },
+              }
+            : { content: { role: "model", parts: [{ text: "DONE" }] } };
+        }
+        async connect(): Promise<BaseLlmConnection> {
+          throw new Error("not implemented");
+        }
+      })();
+      const agent = new LlmAgent({
+        name: "real",
+        model,
+        tools: [
+          new LongRunningFunctionTool({
+            name: "ask_human",
+            description: "Ask a human.",
+            parameters: z.object({ question: z.string() }),
+            execute: async () => ({ status: "pending" }),
+          }),
+        ],
+      });
+      const turn = await session(singleStep(agent), { resumable });
 
-    const first = await turn(START);
-    expect(types(first.events).at(-1)).toBe("workflow_waiting");
-    // Re-entered twice without an answer.
-    await turn(START);
-    await turn(START);
-    const answered = await turn(answer("lro-1", "ask_human"));
-    expect(types(answered.events)).toContain("workflow_completed");
-    // A new message starts a fresh run whose step inherits the history.
-    const fresh = await turn({ role: "user", parts: [{ text: "again" }] });
-    expect(fresh.error).toBeUndefined();
+      const first = await turn(START);
+      expect(types(first.events).at(-1)).toBe("workflow_waiting");
+      // Re-entered twice without an answer.
+      await turn(START);
+      await turn(START);
+      const answered = await turn(answer("lro-1", "ask_human"));
+      expect(types(answered.events)).toContain("workflow_completed");
+      // A new message starts a fresh run whose step inherits the history.
+      const fresh = await turn({ role: "user", parts: [{ text: "again" }] });
+      expect(fresh.error).toBeUndefined();
 
-    const last = requests.at(-1) as unknown as Content[];
-    const callIds = last.flatMap((content) =>
-      (content.parts ?? []).flatMap((part) =>
-        part.functionCall?.id ? [part.functionCall.id] : [],
-      ),
-    );
-    expect(requests.length).toBeGreaterThanOrEqual(3);
-    expect(callIds.filter((id) => id === "lro-1")).toHaveLength(1);
-    expect(
-      last.filter((content) =>
-        content.parts?.some((part) => part.text === "I asked a human."),
-      ),
-    ).toHaveLength(0);
-  });
+      const last = requests.at(-1) as unknown as Content[];
+      const callIds = last.flatMap((content) =>
+        (content.parts ?? []).flatMap((part) =>
+          part.functionCall?.id ? [part.functionCall.id] : [],
+        ),
+      );
+      expect(requests.length).toBeGreaterThanOrEqual(3);
+      expect(callIds.filter((id) => id === "lro-1")).toHaveLength(1);
+      expect(
+        last.filter((content) =>
+          content.parts?.some((part) => part.text === "I asked a human."),
+        ),
+      ).toHaveLength(0);
+    },
+  );
 
   test("an outer gateway still sees the interrupt after re-entry", async () => {
     const parent = (agent: BaseAgent, invocationId: string) =>

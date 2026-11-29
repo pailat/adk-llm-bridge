@@ -157,7 +157,7 @@ export class ScriptWorkflowAgent extends BaseAgent {
     }
     this.#gateway = config.gateway;
     this.#createAgentFactory = config.createAgentFactory;
-    routeStepResumesToWorkflow(this);
+    routeStepResumesToWorkflow(this, config.checkpointStore);
   }
 
   protected async *runAsyncImpl(
