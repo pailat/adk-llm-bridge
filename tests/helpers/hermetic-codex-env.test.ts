@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { HERMETIC_CODEX_ENV_KEYS, withHermeticCodexEnv } from "./env.js";
-import { resolveBridgeToSource } from "./example-modules.js";
+import { resolveBridgeToSource } from "./example-modules/index.js";
 
 resolveBridgeToSource();
 const CODEX_EXAMPLE = "../../examples/basic-agent-codex/agent.ts";
