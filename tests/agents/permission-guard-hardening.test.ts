@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -13,9 +14,13 @@ import {
   type PermissionRequest,
 } from "../../src/agents/permissions/confirmation.js";
 import { canonicalPath } from "../../src/agents/permissions/paths.js";
+import { createStepWriteRealPath } from "../../src/workflows/node/index.js";
 
 const dirs: string[] = [];
+/** Directories made unreadable by a test; their mode is restored first. */
+const locks: string[] = [];
 afterEach(() => {
+  for (const dir of locks.splice(0)) chmodSync(dir, 0o755);
   for (const dir of dirs.splice(0))
     rmSync(dir, { recursive: true, force: true });
 });
@@ -113,6 +118,29 @@ describe.skipIf(process.platform === "win32")(
         ),
       ).toMatchObject({ behavior: "deny" });
     });
+
+    // Root reads a mode 000 directory anyway, so the entry is only unreadable
+    // for another user.
+    test.skipIf(process.getuid?.() === 0)(
+      "an entry that cannot be read fails closed",
+      () => {
+        const { root } = layout();
+        const locked = join(root, "locked");
+        mkdirSync(locked);
+        chmodSync(locked, 0o000);
+        locks.push(locked);
+        const child = join(locked, "a.txt");
+        expect(canonicalPath(child, root)).toBeUndefined();
+        expect(
+          guardPermissionRequest(
+            { mode: "workspace-write", allowedPaths: [root] },
+            write(child),
+            { workingDirectory: root },
+          ),
+        ).toMatchObject({ behavior: "deny" });
+        expect(createStepWriteRealPath(root)("locked/a.txt")).toBeUndefined();
+      },
+    );
   },
 );
 
