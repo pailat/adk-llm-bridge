@@ -11,6 +11,7 @@ import { InputValidationError } from "@google/adk";
 import { getProviderConfig } from "../../config.js";
 import { BaseProviderLlm } from "../../core/base-provider-llm.js";
 import { resolveConfig } from "../../core/config-resolver.js";
+import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../core/default-max-output-tokens.js";
 import type { ProviderDefinition } from "../../core/provider-definition.js";
 import {
   hostnameOf,
@@ -160,6 +161,16 @@ export class AnthropicLlm extends BaseProviderLlm {
    * Maximum tokens to generate in responses.
    */
   private readonly maxTokens: number;
+
+  /**
+   * The `max_tokens` sent when the request sets no `maxOutputTokens`: the
+   * instance or global `maxTokens`, else the bridge default.
+   *
+   * @internal
+   */
+  get [DEFAULT_MAX_OUTPUT_TOKENS](): number {
+    return this.maxTokens;
+  }
 
   /** Resolved setting: `false` off, `true` or `{ ttl }` always on, `undefined` automatic (only when the request can be reused). */
   private readonly promptCaching: PromptCachingConfig | undefined;

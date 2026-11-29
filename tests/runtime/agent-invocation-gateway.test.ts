@@ -2254,6 +2254,21 @@ describe("AgentInvocationGateway finish reason", () => {
       outputTokens: 4339,
       thoughtsTokens: 7661,
       maxOutputTokens: 12000,
+      reasoning: "provider-default",
+    });
+    // A successful run records the same cap and reasoning, and the pilot's
+    // 4,339 completion plus 7,661 reasoning tokens rebuild the 12,000 billed.
+    expect(result.outputSettings).toEqual([
+      {
+        author: "worker",
+        maxOutputTokens: 12000,
+        reasoning: "provider-default",
+      },
+    ]);
+    expect(result.usage).toMatchObject({
+      completionTokens: 4339,
+      reasoningOutputTokens: 7661,
+      totalTokens: 12010,
     });
   });
 

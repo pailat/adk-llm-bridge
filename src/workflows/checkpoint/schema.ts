@@ -496,7 +496,46 @@ function isStepResult(
       (isPlainRecord(value.stateDelta) && isJsonSafe(value.stateDelta))) &&
     (value.usage === undefined || isWorkflowStepUsage(value.usage)) &&
     (value.models === undefined || isWorkflowStepModels(value.models)) &&
+    (value.outputSettings === undefined ||
+      (Array.isArray(value.outputSettings) &&
+        value.outputSettings.every(isOutputSettings))) &&
     (value.finishReason === undefined || isNonEmptyString(value.finishReason))
+  );
+}
+
+/**
+ * Whether a stored value is one `AgentInvocationOutputSettings` entry: a
+ * non-empty author, a non-negative cap or `"provider-default"`, and a
+ * reasoning of `"provider-default"` or a record of well-typed thinking fields.
+ */
+function isOutputSettings(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const { author, maxOutputTokens, reasoning } = value;
+  return (
+    Object.keys(value).length === 3 &&
+    isNonEmptyString(author) &&
+    (maxOutputTokens === "provider-default" ||
+      (isFiniteNumber(maxOutputTokens) && maxOutputTokens >= 0)) &&
+    (reasoning === "provider-default" || isThinkingSettings(reasoning))
+  );
+}
+
+const THINKING_SETTINGS_FIELDS = new Set([
+  "thinkingBudget",
+  "thinkingLevel",
+  "includeThoughts",
+]);
+
+function isThinkingSettings(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    Object.keys(value).every((key) => THINKING_SETTINGS_FIELDS.has(key)) &&
+    (value.thinkingBudget === undefined ||
+      isFiniteNumber(value.thinkingBudget)) &&
+    (value.thinkingLevel === undefined ||
+      typeof value.thinkingLevel === "string") &&
+    (value.includeThoughts === undefined ||
+      typeof value.includeThoughts === "boolean")
   );
 }
 
@@ -525,6 +564,10 @@ function isWorkflowStepUsage(value: unknown): value is WorkflowStepUsage {
     (value.cacheCreationTokens === undefined ||
       (isFiniteNumber(value.cacheCreationTokens) &&
         value.cacheCreationTokens >= 0)) &&
+    // Optional: results saved before reasoning was reported carry none.
+    (value.reasoningOutputTokens === undefined ||
+      (isFiniteNumber(value.reasoningOutputTokens) &&
+        value.reasoningOutputTokens >= 0)) &&
     (value.costUsd === undefined ||
       (isFiniteNumber(value.costUsd) && value.costUsd >= 0))
   );

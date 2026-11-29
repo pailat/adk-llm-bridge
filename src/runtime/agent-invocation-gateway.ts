@@ -6,11 +6,13 @@ import {
   createEventActions,
   type Event,
   getFunctionCalls,
+  getFunctionResponses,
   getPendingUserInputRequests,
   InvocationContext,
   isBaseAgent,
   isBaseLlm,
   isBaseToolset,
+  isBuiltInPlanner,
   isFinalResponse,
   isLlmAgent,
   isLlmCallsLimitExceededError,
@@ -27,6 +29,7 @@ import {
   CACHE_CREATION_METADATA_KEY,
   COST_METADATA_KEY,
 } from "../converters/cache-usage.js";
+import { defaultMaxOutputTokens } from "../core/default-max-output-tokens.js";
 import { isTempStateKey, withoutTempStateKeys } from "../utils/state.js";
 import { isWorkflowAgent } from "../workflows/internal/workflow-agent-brand.js";
 
@@ -44,9 +47,29 @@ import { isWorkflowAgent } from "../workflows/internal/workflow-agent-brand.js";
 export interface AgentInvocationUsage {
   /** Summed `promptTokenCount`. */
   promptTokens: number;
-  /** Summed `candidatesTokenCount`. */
+  /**
+   * Summed `candidatesTokenCount`: the visible output (text and tool calls).
+   * It leaves out reasoning wherever the provider reports reasoning apart
+   * (OpenAI-compatible providers, AI Gateway and OpenRouter included, and
+   * Gemini, and Anthropic); see `reasoningOutputTokens`. An Anthropic
+   * response that reports no `thinking_tokens` keeps its thinking here. The
+   * billed output is `completionTokens + (reasoningOutputTokens ?? 0)`.
+   */
   completionTokens: number;
-  /** Summed `totalTokenCount` (prompt + completion when absent). */
+  /**
+   * Summed reasoning (thinking) output tokens, `thoughtsTokenCount`: OpenAI
+   * `completion_tokens_details.reasoning_tokens`, Anthropic
+   * `output_tokens_details.thinking_tokens` or Gemini `thoughtsTokenCount`.
+   * Not part of `completionTokens`, and counted against `maxOutputTokens`.
+   * Absent when no event in the run reported one (such as an Anthropic
+   * response without `thinking_tokens`, whose thinking is then inside
+   * `completionTokens`).
+   */
+  reasoningOutputTokens?: number;
+  /**
+   * Summed `totalTokenCount`, prompt plus all output, reasoning included.
+   * When a response reports none, its prompt + completion + reasoning tokens.
+   */
   totalTokens: number;
   /**
    * Summed `cachedContentTokenCount`. Cached tokens are part of
@@ -175,12 +198,93 @@ export interface AgentInvocationIncomplete {
   /** `usageMetadata.thoughtsTokenCount`; reasoning counts against the cap. */
   thoughtsTokens?: number;
   /**
-   * `generateContentConfig.maxOutputTokens` of the author when exactly one
-   * `LlmAgent` has that name and sets one. This is the configured cap, not
+   * The author's cap when exactly one `LlmAgent` has that name, as in
+   * {@link AgentInvocationOutputSettings.maxOutputTokens}; absent where that
+   * records `"provider-default"`. This is the configured cap, not
    * necessarily the cap that was sent (callbacks and provider defaults can
    * change it).
    */
   maxOutputTokens?: number;
+  /**
+   * The author's configured reasoning, as in
+   * {@link AgentInvocationOutputSettings.reasoning}, when exactly one
+   * `LlmAgent` has that name.
+   */
+  reasoning?: AgentInvocationReasoningSetting;
+}
+
+/**
+ * The thinking settings an `LlmAgent` configures: the `thinkingConfig` of its
+ * `BuiltInPlanner` when it has one (ADK applies that one), else of its
+ * `generateContentConfig`. Only the fields the agent sets are present.
+ *
+ * @remarks
+ * The bridge maps them per provider: OpenAI-compatible providers get a
+ * `reasoning_effort` from `thinkingBudget`, and a budget of 0 or less sends
+ * nothing; AI Gateway and OpenRouter get a `reasoning` object (`effort` or
+ * `max_tokens`, `enabled: false` for a budget of 0 or less); Anthropic gets
+ * `thinking.budget_tokens`.
+ *
+ * These are the configured values; what the bridge sends can differ:
+ * - Without a `thinkingBudget`, AI Gateway and OpenRouter (and OpenAI and
+ *   xAI reasoning models) get effort `"medium"`, so `thinkingConfig: {}`
+ *   turns reasoning on at medium effort.
+ * - Anthropic sends a budget of at least 1,024: no budget, or a positive one
+ *   below 1,024, becomes 1,024 (a budget of 0 or less sends no thinking).
+ * - Anthropic raises `max_tokens` to `budget_tokens + 1` when the cap is not
+ *   above the budget, so the sent cap can exceed the recorded
+ *   `maxOutputTokens`.
+ */
+export interface AgentInvocationThinkingSettings {
+  /** `thinkingConfig.thinkingBudget`. */
+  thinkingBudget?: number;
+  /** `thinkingConfig.thinkingLevel`. */
+  thinkingLevel?: string;
+  /** `thinkingConfig.includeThoughts`. */
+  includeThoughts?: boolean;
+}
+
+/**
+ * The reasoning an agent asked for: its {@link AgentInvocationThinkingSettings},
+ * or `"provider-default"` when it sets no `thinkingConfig`. Then the bridge
+ * sends no reasoning option and the provider decides; AI Gateway reasoning
+ * models reason by default.
+ */
+export type AgentInvocationReasoningSetting =
+  | "provider-default"
+  | AgentInvocationThinkingSettings;
+
+/**
+ * The output cap and reasoning one `LlmAgent` of the run was configured with,
+ * JSON-safe.
+ *
+ * @remarks
+ * These are the agent's configured values, not proof of what was sent:
+ * callbacks can change the request, and the bridge adjusts some values per
+ * provider (see {@link AgentInvocationThinkingSettings}). For example, on
+ * Anthropic `maxOutputTokens: 2000` with `thinkingBudget: 4096` is recorded
+ * as 2000 but sent as `max_tokens: 4097`. Reasoning tokens count against
+ * `maxOutputTokens` on OpenAI-compatible providers (AI Gateway included) and
+ * on Anthropic, so a reasoning model can spend the whole cap before it writes
+ * any text.
+ */
+export interface AgentInvocationOutputSettings {
+  /** Name of the `LlmAgent` that made the model calls. */
+  author: string;
+  /**
+   * `generateContentConfig.maxOutputTokens`. When the agent sets none and its
+   * `model` is an Anthropic instance (its own, or for an agent without a
+   * `model` the one it inherits from the nearest `LlmAgent` ancestor that
+   * sets one), the `max_tokens` that instance sends
+   * instead: its `maxTokens`, else the global Anthropic `maxTokens`, else
+   * 4,096. Otherwise `"provider-default"`: the bridge sends no cap and the
+   * provider decides. An Anthropic agent whose `model` is a name string (such
+   * as `"claude-..."`) also records `"provider-default"`, although the bridge
+   * sends the global `maxTokens` or 4,096.
+   */
+  maxOutputTokens: number | "provider-default";
+  /** The reasoning the agent asked for; see {@link AgentInvocationReasoningSetting}. */
+  reasoning: AgentInvocationReasoningSetting;
 }
 
 /**
@@ -225,6 +329,13 @@ export interface AgentInvocationResult {
    * custom agent.
    */
   models?: AgentInvocationModels;
+  /**
+   * The output cap and reasoning of each `LlmAgent` that sent a model
+   * response in the run (with or without usage), once per agent name, in first-seen order; see
+   * {@link AgentInvocationOutputSettings}. A name that no `LlmAgent`, or more
+   * than one, has in the agent tree is left out. Absent when no entry is left.
+   */
+  outputSettings?: AgentInvocationOutputSettings[];
   /**
    * Merged state delta of the non-partial events, without ADK `temp:` keys;
    * absent when empty.
@@ -673,6 +784,13 @@ interface RunTally {
   usage: AgentInvocationUsage;
   /** Model ids seen on non-partial events. */
   models: ModelTally;
+  /**
+   * Output settings of the authors that sent a model response (with or
+   * without usage), first-seen order.
+   */
+  outputSettings: AgentInvocationOutputSettings[];
+  /** Authors already looked up for {@link RunTally.outputSettings}. */
+  settingsAuthors: Set<string>;
   /** Errors seen (event errors and thrown errors). */
   errors: number;
   /** Message of the last error. */
@@ -725,6 +843,8 @@ function emptyTally(): RunTally {
       externalAuthors: new Set(),
       unfoundAuthors: new Set(),
     },
+    outputSettings: [],
+    settingsAuthors: new Set(),
     errors: 0,
     error: undefined,
     errorKind: undefined,
@@ -786,6 +906,7 @@ function countEvent(
     // A streamed function call is repeated on the final event.
     tally.toolCalls += getFunctionCalls(persisted).length;
     addUsage(tally.usage, persisted);
+    countOutputSettings(tally, persisted, agent);
     countModels(tally.models, persisted, agent);
   }
   if (persisted.errorMessage) {
@@ -826,11 +947,8 @@ function incompleteResponse(
   ) {
     return undefined;
   }
-  const owners = llmAgentsByName(root).get(author);
-  const cap =
-    owners?.length === 1
-      ? owners[0]?.generateContentConfig?.maxOutputTokens
-      : undefined;
+  const owner = uniqueLlmAgent(root, author);
+  const cap = owner ? outputCap(owner) : undefined;
   const usage = event.usageMetadata;
   return {
     finishReason,
@@ -842,6 +960,122 @@ function incompleteResponse(
       ? { thoughtsTokens: usage.thoughtsTokenCount }
       : {}),
     ...(typeof cap === "number" ? { maxOutputTokens: cap } : {}),
+    ...(owner ? { reasoning: reasoningSetting(owner) } : {}),
+  };
+}
+
+/**
+ * Adds the output settings of a non-partial event's author the first time
+ * that author sends a model response (see {@link isModelResponse}), so an
+ * endpoint that omits usage is still covered. An author no `LlmAgent`, or
+ * more than one, is named after in the tree of `root` is skipped: its
+ * settings are not known.
+ */
+function countOutputSettings(
+  tally: RunTally,
+  event: Event,
+  root: BaseAgent,
+): void {
+  const { author } = event;
+  if (
+    !author ||
+    author === "user" ||
+    tally.settingsAuthors.has(author) ||
+    !isModelResponse(event)
+  ) {
+    return;
+  }
+  tally.settingsAuthors.add(author);
+  const owner = uniqueLlmAgent(root, author);
+  if (!owner) return;
+  tally.outputSettings.push({
+    author,
+    maxOutputTokens: outputCap(owner) ?? "provider-default",
+    reasoning: reasoningSetting(owner),
+  });
+}
+
+/**
+ * The only `LlmAgent` named `author` in the tree of `root`, or `undefined`
+ * when none or more than one is (its settings are then not known).
+ */
+function uniqueLlmAgent(root: BaseAgent, author: string): LlmAgent | undefined {
+  const owners = llmAgentsByName(root).get(author);
+  return owners?.length === 1 ? owners[0] : undefined;
+}
+
+/** `value` when it is a finite, non-negative number, else `undefined`. */
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/**
+ * The output cap an `LlmAgent` configures: its
+ * `generateContentConfig.maxOutputTokens`, else the cap its model instance
+ * always sends (the Anthropic instance or global `maxTokens`), else
+ * `undefined`. An agent without a model uses the model instance it inherits,
+ * as ADK's `canonicalModel` does; a model name string is not resolved.
+ */
+function outputCap(agent: LlmAgent): number | undefined {
+  return (
+    nonNegativeNumber(agent.generateContentConfig?.maxOutputTokens) ??
+    defaultMaxOutputTokens(inheritedModel(agent))
+  );
+}
+
+/**
+ * The model an `LlmAgent` sends with: its own `model`, else the `model` of
+ * the nearest `LlmAgent` ancestor that sets one (ADK's `canonicalModel`
+ * order). Unlike `canonicalModel` it never builds a model from a name string,
+ * so it returns the string itself.
+ */
+function inheritedModel(agent: LlmAgent): unknown {
+  let current: BaseAgent | undefined = agent;
+  while (current) {
+    if (isLlmAgent(current)) {
+      const model: unknown = current.model;
+      if (isBaseLlm(model) || (typeof model === "string" && model)) {
+        return model;
+      }
+    }
+    current = current.parentAgent;
+  }
+  return undefined;
+}
+
+/**
+ * Whether an event is a model response: it has usage, a finish reason or
+ * content, and no function responses (tool results are not model output).
+ */
+function isModelResponse(event: Event): boolean {
+  if (getFunctionResponses(event).length > 0) return false;
+  return (
+    event.usageMetadata !== undefined ||
+    typeof event.finishReason === "string" ||
+    (event.content?.parts?.length ?? 0) > 0
+  );
+}
+
+/**
+ * The reasoning an `LlmAgent` configures. A `BuiltInPlanner`'s
+ * `thinkingConfig` wins over `generateContentConfig.thinkingConfig`, as ADK
+ * applies it to the request.
+ */
+function reasoningSetting(agent: LlmAgent): AgentInvocationReasoningSetting {
+  const planned = isBuiltInPlanner(agent.planner)
+    ? agent.planner.thinkingConfig
+    : undefined;
+  const thinking = planned ?? agent.generateContentConfig?.thinkingConfig;
+  if (!thinking) return "provider-default";
+  const { thinkingBudget, thinkingLevel, includeThoughts } = thinking;
+  return {
+    ...(typeof thinkingBudget === "number" && Number.isFinite(thinkingBudget)
+      ? { thinkingBudget }
+      : {}),
+    ...(typeof thinkingLevel === "string" ? { thinkingLevel } : {}),
+    ...(typeof includeThoughts === "boolean" ? { includeThoughts } : {}),
   };
 }
 
@@ -1166,6 +1400,9 @@ function aggregateResult(
     },
     usage: { ...tally.usage, toolCalls: tally.toolCalls },
     ...modelsKey(runModels(agent, tally)),
+    ...(tally.outputSettings.length > 0
+      ? { outputSettings: tally.outputSettings }
+      : {}),
     ...(Object.keys(stateDelta).length > 0 ? { stateDelta } : {}),
     ...(tally.finishReason ? { finishReason: tally.finishReason } : {}),
     ...(tally.incomplete ? { incomplete: tally.incomplete } : {}),
@@ -1753,20 +1990,27 @@ function emptyUsage(): AgentInvocationUsage {
 function addUsage(usage: AgentInvocationUsage, event: Event): void {
   // A cost counts without token counters too: an external runtime can
   // report what it charged and no tokens.
-  const cost = event.customMetadata?.[COST_METADATA_KEY];
-  if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+  const cost = nonNegativeNumber(event.customMetadata?.[COST_METADATA_KEY]);
+  if (cost !== undefined) {
     usage.costUsd = (usage.costUsd ?? 0) + cost;
   }
   const meta = event.usageMetadata;
   if (!meta) return;
   const prompt = meta.promptTokenCount ?? 0;
   const completion = meta.candidatesTokenCount ?? 0;
+  const reported = nonNegativeNumber(meta.thoughtsTokenCount);
   usage.promptTokens += prompt;
   usage.completionTokens += completion;
-  usage.totalTokens += meta.totalTokenCount ?? prompt + completion;
+  if (reported !== undefined) {
+    usage.reasoningOutputTokens = (usage.reasoningOutputTokens ?? 0) + reported;
+  }
+  usage.totalTokens +=
+    meta.totalTokenCount ?? prompt + completion + (reported ?? 0);
   usage.cachedTokens += meta.cachedContentTokenCount ?? 0;
-  const written = event.customMetadata?.[CACHE_CREATION_METADATA_KEY];
-  if (typeof written === "number" && Number.isFinite(written) && written >= 0) {
+  const written = nonNegativeNumber(
+    event.customMetadata?.[CACHE_CREATION_METADATA_KEY],
+  );
+  if (written !== undefined) {
     usage.cacheCreationTokens = (usage.cacheCreationTokens ?? 0) + written;
   }
   usage.llmCalls++;
