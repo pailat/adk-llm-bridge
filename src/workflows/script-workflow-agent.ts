@@ -24,6 +24,7 @@ import type {
 import type { WorkflowEvent } from "./events.js";
 import { isWorkflowEvent } from "./events.js";
 import { attachCause } from "./internal/error-support.js";
+import { routeStepResumesToWorkflow } from "./internal/route-step-resumes.js";
 import { WORKFLOW_AGENT_BRAND } from "./internal/workflow-agent-brand.js";
 import {
   invocationContextForNode,
@@ -156,6 +157,7 @@ export class ScriptWorkflowAgent extends BaseAgent {
     }
     this.#gateway = config.gateway;
     this.#createAgentFactory = config.createAgentFactory;
+    routeStepResumesToWorkflow(this);
   }
 
   protected async *runAsyncImpl(

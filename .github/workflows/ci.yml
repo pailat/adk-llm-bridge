@@ -226,7 +226,9 @@ jobs:
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
           echo "ADK_TARBALL=$(ls "$RUNNER_TEMP"/google-adk-*.tgz | head -n1)" >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
+      # --no-save keeps package.json and bun.lock as committed: the suite checks
+      # the declared @google/adk range, which a saved file: spec would replace.
       - name: Install the canary @google/adk (not committed)
-        run: bun add --dev "@google/adk@file:$ADK_TARBALL"
+        run: bun add --dev --no-save "@google/adk@file:$ADK_TARBALL"
       # Includes the NodeNext consumer check on the same build.
       - run: bun run ci
