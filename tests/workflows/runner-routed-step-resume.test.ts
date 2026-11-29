@@ -18,6 +18,12 @@ import {
   type AgentInvocationRequest,
   type AgentInvocationResult,
 } from "../../src/runtime/agent-invocation-gateway.js";
+import type { WorkflowCheckpointV1 } from "../../src/workflows/checkpoint/schema.js";
+import type {
+  LoadWorkflowCheckpointInput,
+  SaveWorkflowCheckpointInput,
+  WorkflowCheckpointStore,
+} from "../../src/workflows/checkpoint/store.js";
 import {
   defineScriptWorkflow,
   defineWorkflow,
@@ -588,11 +594,63 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     const retried = turn(ANSWER);
 
     expect(typesOf(second, "flow")).toContain("workflow_completed");
-    // As in a non-resumable app: the stale answer never reaches the agent.
+    // While the workflow keeps the run's checkpoint, the stale answer never
+    // reaches the agent.
     await expect(retried).rejects.toMatchObject({
       code: "WORKFLOW_INPUT_MISMATCH",
     });
     expect(ask.calls).toBe(2);
+  });
+
+  test("a repeated answer after the workflow's checkpoint is gone runs the agent, not a fresh workflow run", async () => {
+    /** Keeps a checkpoint only while its run is unfinished, as a TTL might. */
+    class ForgetfulStore implements WorkflowCheckpointStore {
+      readonly #saved = new Map<string, WorkflowCheckpointV1>();
+
+      async load(input: LoadWorkflowCheckpointInput) {
+        return this.#saved.get(input.executionId);
+      }
+
+      async save(input: SaveWorkflowCheckpointInput) {
+        const { checkpoint } = input;
+        if (checkpoint.status === "running") {
+          this.#saved.set(checkpoint.executionId, checkpoint);
+        } else {
+          this.#saved.delete(checkpoint.executionId);
+        }
+        return { checkpointKey: checkpoint.executionId, stateDelta: {} };
+      }
+    }
+    const ask = new AskAgent();
+    let handlerRuns = 0;
+    const workflow = new WorkflowAgent({
+      name: "flow",
+      subAgents: [ask],
+      checkpointStore: new ForgetfulStore(),
+      definition: defineWorkflow({
+        id: "ask-flow",
+        version: "1",
+        handler: async (ctx) => {
+          handlerRuns += 1;
+          const result = await ctx.run({
+            id: "ask",
+            agentName: "ask",
+            input: ctx.inputText,
+          });
+          return `done(${result.output})`;
+        },
+      }),
+    });
+    const turn = await sessionTurns(workflow, { resumable: true });
+    await turn(START);
+    const second = await turn(ANSWER);
+    const runsAfterAnswer = handlerRuns;
+
+    const retried = await turn(ANSWER);
+
+    expect(typesOf(second, "flow")).toContain("workflow_completed");
+    expect(typesOf(retried, "flow")).toEqual([]);
+    expect(handlerRuns).toBe(runsAfterAnswer);
   });
 
   test("the routing decision waits for the first iteration", async () => {

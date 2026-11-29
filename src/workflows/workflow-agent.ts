@@ -117,7 +117,7 @@ export class WorkflowAgent extends BaseAgent {
       new AgentInvocationGateway({
         resolveAgent: (name) => this.#declaredAgents.get(name),
       });
-    routeStepResumesToWorkflow(this);
+    routeStepResumesToWorkflow(this, config.checkpointStore);
   }
 
   protected async *runAsyncImpl(
