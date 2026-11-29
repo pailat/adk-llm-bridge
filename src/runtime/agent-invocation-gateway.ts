@@ -784,7 +784,10 @@ interface RunTally {
   usage: AgentInvocationUsage;
   /** Model ids seen on non-partial events. */
   models: ModelTally;
-  /** Output settings of the authors that reported usage, first-seen order. */
+  /**
+   * Output settings of the authors that sent a model response (with or
+   * without usage), first-seen order.
+   */
   outputSettings: AgentInvocationOutputSettings[];
   /** Authors already looked up for {@link RunTally.outputSettings}. */
   settingsAuthors: Set<string>;
@@ -944,8 +947,7 @@ function incompleteResponse(
   ) {
     return undefined;
   }
-  const owners = llmAgentsByName(root).get(author);
-  const owner = owners?.length === 1 ? owners[0] : undefined;
+  const owner = uniqueLlmAgent(root, author);
   const cap = owner ? outputCap(owner) : undefined;
   const usage = event.usageMetadata;
   return {
@@ -984,13 +986,29 @@ function countOutputSettings(
     return;
   }
   tally.settingsAuthors.add(author);
-  const owners = llmAgentsByName(root).get(author);
-  if (owners?.length !== 1 || !owners[0]) return;
+  const owner = uniqueLlmAgent(root, author);
+  if (!owner) return;
   tally.outputSettings.push({
     author,
-    maxOutputTokens: outputCap(owners[0]) ?? "provider-default",
-    reasoning: reasoningSetting(owners[0]),
+    maxOutputTokens: outputCap(owner) ?? "provider-default",
+    reasoning: reasoningSetting(owner),
   });
+}
+
+/**
+ * The only `LlmAgent` named `author` in the tree of `root`, or `undefined`
+ * when none or more than one is (its settings are then not known).
+ */
+function uniqueLlmAgent(root: BaseAgent, author: string): LlmAgent | undefined {
+  const owners = llmAgentsByName(root).get(author);
+  return owners?.length === 1 ? owners[0] : undefined;
+}
+
+/** `value` when it is a finite, non-negative number, else `undefined`. */
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
 }
 
 /**
@@ -1001,9 +1019,10 @@ function countOutputSettings(
  * as ADK's `canonicalModel` does; a model name string is not resolved.
  */
 function outputCap(agent: LlmAgent): number | undefined {
-  const cap = agent.generateContentConfig?.maxOutputTokens;
-  if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0) return cap;
-  return defaultMaxOutputTokens(inheritedModel(agent));
+  return (
+    nonNegativeNumber(agent.generateContentConfig?.maxOutputTokens) ??
+    defaultMaxOutputTokens(inheritedModel(agent))
+  );
 }
 
 /**
@@ -1971,21 +1990,15 @@ function emptyUsage(): AgentInvocationUsage {
 function addUsage(usage: AgentInvocationUsage, event: Event): void {
   // A cost counts without token counters too: an external runtime can
   // report what it charged and no tokens.
-  const cost = event.customMetadata?.[COST_METADATA_KEY];
-  if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+  const cost = nonNegativeNumber(event.customMetadata?.[COST_METADATA_KEY]);
+  if (cost !== undefined) {
     usage.costUsd = (usage.costUsd ?? 0) + cost;
   }
   const meta = event.usageMetadata;
   if (!meta) return;
   const prompt = meta.promptTokenCount ?? 0;
   const completion = meta.candidatesTokenCount ?? 0;
-  const reasoning = meta.thoughtsTokenCount;
-  const reported =
-    typeof reasoning === "number" &&
-    Number.isFinite(reasoning) &&
-    reasoning >= 0
-      ? reasoning
-      : undefined;
+  const reported = nonNegativeNumber(meta.thoughtsTokenCount);
   usage.promptTokens += prompt;
   usage.completionTokens += completion;
   if (reported !== undefined) {
@@ -1994,8 +2007,10 @@ function addUsage(usage: AgentInvocationUsage, event: Event): void {
   usage.totalTokens +=
     meta.totalTokenCount ?? prompt + completion + (reported ?? 0);
   usage.cachedTokens += meta.cachedContentTokenCount ?? 0;
-  const written = event.customMetadata?.[CACHE_CREATION_METADATA_KEY];
-  if (typeof written === "number" && Number.isFinite(written) && written >= 0) {
+  const written = nonNegativeNumber(
+    event.customMetadata?.[CACHE_CREATION_METADATA_KEY],
+  );
+  if (written !== undefined) {
     usage.cacheCreationTokens = (usage.cacheCreationTokens ?? 0) + written;
   }
   usage.llmCalls++;

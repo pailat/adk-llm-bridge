@@ -223,8 +223,9 @@ export interface WorkflowStepResult {
    * `AgentInvocationThinkingSettings`). With no agent cap, an Anthropic model
    * instance records the `max_tokens` it sends (see
    * `AgentInvocationOutputSettings.maxOutputTokens`). A capped step's
-   * `WORKFLOW_STEP_INCOMPLETE` details carry the same `maxOutputTokens` and
-   * `reasoning` keys. Absent when no such agent ran (an `ExternalAgent` or
+   * `WORKFLOW_STEP_INCOMPLETE` details carry the author's `reasoning` and,
+   * when it has a cap, `maxOutputTokens` (left out where this records
+   * `"provider-default"`); see `AgentInvocationIncomplete`. Absent when no such agent ran (an `ExternalAgent` or
    * custom agent step) and in checkpoints saved before it existed. When
    * present in a stored checkpoint it must be an array of well-formed entries,
    * or the checkpoint is rejected as corrupt.

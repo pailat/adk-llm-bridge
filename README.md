@@ -348,7 +348,9 @@ const writer = new LlmAgent({
 Every completed workflow step records what its agents were configured with
 in `outputSettings` (`maxOutputTokens` and `reasoning`, each
 `"provider-default"` when unset), and a `WORKFLOW_STEP_INCOMPLETE` failure
-carries the same `maxOutputTokens` and `reasoning` keys in its details.
+carries the author's `reasoning` in its details, plus `maxOutputTokens` when
+there is a cap (the key is left out where `outputSettings` records
+`"provider-default"`).
 When an agent sets no `maxOutputTokens` and its `model` is an Anthropic
 instance (its own, or the one a sub-agent without a `model` inherits from its
 parent), the step records the `max_tokens` that instance sends: its

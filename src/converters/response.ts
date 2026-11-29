@@ -328,6 +328,10 @@ function isReasoningOutsideCompletion(
  * `total_tokens = prompt + completion + reasoning`; then `completion_tokens` is
  * already the visible output and is kept whole. Either way candidates plus
  * thoughts is the billed output. `totalTokenCount` is the provider's total.
+ * Usage that fits neither shape (no `total_tokens`, or one that matches
+ * neither sum) is read the OpenAI way; when its reasoning exceeds
+ * `completion_tokens` the candidates are clamped to 0, so candidates plus
+ * thoughts is then the reasoning alone and can undercount the billed output.
  *
  * @internal
  */

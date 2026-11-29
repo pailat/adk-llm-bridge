@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -450,6 +450,43 @@ describe("runExternalAgentOnce: answer, errors and usage", () => {
     expect(outcome.usage.turns).toBe(3);
     expect(outcome.usage.tokens.total).toBe(155);
     expect(outcome.usage.tokens.cacheCreation).toBe(5);
+  });
+
+  test("run tokens count reasoning in output, so total stays input + output", async () => {
+    // A delegated reasoning model reports its thinking apart from the
+    // visible output: 4,339 completion plus 7,661 reasoning is 12,000 billed.
+    const run = AgentInvocationGateway.prototype.run;
+    const spy = spyOn(
+      AgentInvocationGateway.prototype,
+      "run",
+    ).mockImplementation(async function (
+      this: AgentInvocationGateway,
+      request,
+    ) {
+      const result = await run.call(this, request);
+      result.usage.promptTokens = 1_000;
+      result.usage.completionTokens = 4_339;
+      result.usage.reasoningOutputTokens = 7_661;
+      result.usage.cachedTokens = 0;
+      result.usage.cacheCreationTokens = undefined;
+      result.usage.totalTokens = 13_000;
+      return result;
+    });
+    try {
+      const outcome = await runExternalAgentOnce(
+        scriptedAgent(oneTurn("sdk-acme-14", "done")),
+        { prompt: "think" },
+      );
+      expect(outcome.usage.tokens).toEqual({
+        input: 1_000,
+        output: 12_000,
+        reasoning: 7_661,
+        cacheRead: 0,
+        total: 13_000,
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test("a failed run has empty text and keeps its tokens", async () => {

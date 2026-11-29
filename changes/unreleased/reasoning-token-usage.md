@@ -5,8 +5,9 @@
   (thinking) tokens the providers report (`thoughtsTokenCount`: OpenAI-compatible
   `completion_tokens_details.reasoning_tokens`, Anthropic
   `output_tokens_details.thinking_tokens`, Gemini `thoughtsTokenCount`).
-  `completionTokens` never included them on those providers, so a reasoning
-  step looked cheaper than it was billed: an AI Gateway step that reported
+  `completionTokens` leaves them out on OpenAI-compatible providers and
+  Gemini (and on Anthropic when the response reports `thinking_tokens`; see
+  "Changed"), so a reasoning step looked cheaper than it was billed: an AI Gateway step that reported
   4,339 completion tokens was billed 12,000 output tokens, 7,661 of them
   reasoning. The billed output is now
   `completionTokens + (reasoningOutputTokens ?? 0)`. The field is absent when
@@ -30,6 +31,8 @@
   `AgentInvocationIncomplete` gain the same `reasoning` key next to
   `maxOutputTokens`. New types `AgentInvocationOutputSettings`,
   `AgentInvocationReasoningSetting` and `AgentInvocationThinkingSettings`.
+- **`AgentRunTokens.reasoning`** (`runExternalAgentOnce` usage): the
+  reasoning tokens of the run's model calls, when any reported them apart.
 - **`ExternalAgent`** spans set `gen_ai.provider.name` to the runtime's
   provider id. They keep `gen_ai.system`, which the OpenTelemetry GenAI
   conventions deprecate.
@@ -52,6 +55,12 @@
 
 ### Fixed
 
+- **`AgentRunTokens.output`** of `runExternalAgentOnce` now includes the
+  reasoning tokens (`completionTokens + reasoningOutputTokens`), as its
+  "tokens the model generated" says, so `total` is again `input + output`.
+  It used to leave out the reasoning of OpenAI-compatible and Gemini calls,
+  and with the Anthropic split above it would have dropped Anthropic
+  thinking too.
 - **`candidatesTokenCount`** on OpenAI-compatible responses whose
   `total_tokens` is prompt + completion + reasoning (xAI reports reasoning
   outside `completion_tokens`): the bridge subtracted the reasoning from
