@@ -8,6 +8,7 @@ import {
   type InvocationContext,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
   Runner,
+  SequentialAgent,
 } from "@google/adk";
 import type { Content } from "@google/genai";
 import {
@@ -205,6 +206,68 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     expect(String(second.findLast((e) => e.output !== undefined)?.output)).toBe(
       'outer(done(got {"name":"Acme"}))',
     );
+    expect(ask.calls).toBe(2);
+  });
+
+  test("resumes the workflow when the call comes from inside a composite step", async () => {
+    const ask = new AskAgent();
+    const pipeline = new SequentialAgent({
+      name: "pipeline",
+      subAgents: [ask],
+    });
+    const workflow = new WorkflowAgent({
+      name: "flow",
+      subAgents: [pipeline],
+      definition: defineWorkflow({
+        id: "pipeline-flow",
+        version: "1",
+        handler: async (ctx) => {
+          const result = await ctx.run({
+            id: "pipeline",
+            agentName: "pipeline",
+            input: ctx.inputText,
+          });
+          return `done(${result.output})`;
+        },
+      }),
+    });
+
+    const { first, second } = await resumableTurns(workflow);
+
+    expect(typesOf(first, "flow").at(-1)).toBe("workflow_waiting");
+    expect(typesOf(second, "flow")).toContain("workflow_completed");
+    expect(ask.calls).toBe(2);
+  });
+
+  test("resumes the outermost workflow across a non-workflow agent between workflows", async () => {
+    const ask = new AskAgent();
+    const inner = new WorkflowAgent({
+      name: "inner",
+      subAgents: [ask],
+      definition: askDefinition,
+    });
+    const wrap = new SequentialAgent({ name: "wrap", subAgents: [inner] });
+    const outer = new WorkflowAgent({
+      name: "outer",
+      subAgents: [wrap],
+      definition: defineWorkflow({
+        id: "outer-wrap-flow",
+        version: "1",
+        handler: async (ctx) => {
+          const result = await ctx.run({
+            id: "wrap",
+            agentName: "wrap",
+            input: ctx.inputText,
+          });
+          return `outer(${result.output})`;
+        },
+      }),
+    });
+
+    const { first, second } = await resumableTurns(outer);
+
+    expect(typesOf(first, "outer").at(-1)).toBe("workflow_waiting");
+    expect(typesOf(second, "outer")).toContain("workflow_completed");
     expect(ask.calls).toBe(2);
   });
 
