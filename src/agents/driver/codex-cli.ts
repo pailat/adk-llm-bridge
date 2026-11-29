@@ -105,6 +105,10 @@ const CODEX_CLI_PINNED_FLAGS: PinnedFlags = {
     "--cd",
     "-C",
     "--worktree",
+    // Runs the session on an existing app server (codex-cli 0.172.0), under
+    // that server's sandbox and approvals instead of the pinned flags.
+    "--remote",
+    "--remote-auth-token-env",
     "--profile",
     "-p",
     "--enable",
@@ -142,11 +146,11 @@ const CODEX_CLI_PINNED_FLAGS: PinnedFlags = {
  * @internal
  */
 export const CODEX_CLI_PINNED_FLAGS_REVIEW = Object.freeze({
-  reviewedCliVersion: "0.167.2",
+  reviewedCliVersion: "0.172.0",
   sdkPackage: "@openai/codex-sdk",
-  sdkPeerRange: "0.167.2",
-  reviewedSdkVersion: "0.167.2",
-  reviewedBundledCliVersion: "0.167.2",
+  sdkPeerRange: "0.167.2 || 0.172.0",
+  reviewedSdkVersion: "0.172.0",
+  reviewedBundledCliVersion: "0.172.0",
 });
 
 /**
@@ -175,6 +179,8 @@ const CODEX_EXEC_VALUE_FLAGS: readonly string[] = [
   "-C",
   "--cd",
   "--add-dir",
+  "--remote",
+  "--remote-auth-token-env",
   "--thread-source",
   "--cyber-access-program",
   "--output-schema",

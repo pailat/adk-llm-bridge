@@ -103,7 +103,7 @@ afterAll(() => {
 
 function runHost(
   runtime: "bun" | "node",
-  leg: "driver" | "sdk",
+  leg: "driver" | "sdk" | "raw",
   stub: Stub,
   promptBytes: number,
   abortMs = 0,
@@ -127,6 +127,24 @@ function runHost(
   }
   return JSON.parse(line) as HostReport;
 }
+
+// The installed SDK's own exec, with no containment. When this fails, the
+// SDK handles the stdin error itself: verify the release, then delete the
+// contained copy in src/agents/driver/codex-sdk-exec.ts and use the SDK's
+// exec (keeping the typed CODEX_SDK_INPUT_NOT_DELIVERED mapping).
+describe.skipIf(process.platform === "win32")(
+  "the SDK's own exec still leaves the stdin error uncaught (the reason for the copy)",
+  () => {
+    test(
+      "node: a codex that exits while a 1 MiB prompt is written",
+      () => {
+        const report = runHost("node", "raw", "exitMidWrite", MIB);
+        expect(report.uncaught).toContain("EPIPE");
+      },
+      TIMEOUT_MS,
+    );
+  },
+);
 
 describe.skipIf(process.platform === "win32")(
   "CodexSdkDriver contains a stdin write error (Bun, full driver)",

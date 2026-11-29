@@ -28,7 +28,8 @@
  *
  * The copy is temporary: it stays until `@openai/codex-sdk` handles stdin
  * errors itself, and is removed once an SDK version with that fix is
- * verified (the fault tests pass on it without the copy).
+ * verified (the fault tests pass on it without the copy). 0.172.0 writes
+ * the prompt with no listener; its `dist/` is the same as 0.167.2's.
  *
  * This module imports only `node:` modules, so it also runs under Node's
  * type stripping (the fault tests load it that way).
@@ -46,14 +47,17 @@ import { DEFAULT_KILL_GRACE_MS, drainAfterExit } from "./spawn.js";
  * The `@openai/codex-sdk` version whose exec path this module copies. A test
  * fails when the installed SDK differs, so a bump re-reviews the copy.
  */
-export const CONTAINED_CODEX_SDK_VERSION = "0.167.2";
+export const CONTAINED_CODEX_SDK_VERSION = "0.172.0";
 
 /**
  * The `@openai/codex-sdk` versions the contained exec was copied from and
  * checked against. The driver refuses an SDK client on any other version.
+ * 0.167.2 is also accepted: its `dist/` is byte-identical to 0.172.0's, which
+ * the `codex-sdk-versions` CI job checks.
  */
 export const SUPPORTED_CODEX_SDK_VERSIONS: readonly string[] = [
   CONTAINED_CODEX_SDK_VERSION,
+  "0.167.2",
 ];
 
 /** Starts the child; `node:child_process` `spawn` unless a test injects one. */
@@ -440,7 +444,7 @@ function readInstalledVersion(): string | undefined {
  * `"unsupported-version"` when the SDK version is not in
  * {@link SUPPORTED_CODEX_SDK_VERSIONS} or cannot be read; `"unknown-shape"`
  * when the version is supported but the exec's fields differ from SDK
- * 0.167.2. On the last two the client is left as is, and its exec is not
+ * 0.172.0. On the last two the client is left as is, and its exec is not
  * contained.
  */
 export function containCodexSdkClient(

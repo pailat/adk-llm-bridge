@@ -1,5 +1,5 @@
 /**
- * The contained Codex exec copies `@openai/codex-sdk` 0.167.2 internals. These
+ * The contained Codex exec copies `@openai/codex-sdk` 0.172.0 internals. These
  * tests pin that version, check that the copy sends the argv and env the SDK
  * sends, and check how `CodexSdkDriver` installs it and fails closed when it
  * cannot.
@@ -61,6 +61,73 @@ describe("the Codex SDK version the containment copies", () => {
   });
 });
 
+/**
+ * The SHA-256 of the bytes of the SDK's `dist/index.js`, the one module the
+ * package exports (it imports only Node built-ins). Hashing the whole file
+ * covers the `CodexExec`, `Thread` and `Codex` classes and the module-level
+ * helpers that shape argv and env (`serializeConfigOverrides`,
+ * `flattenConfigOverrides`, `toTomlValue`, `formatTomlKey`, `prependPathDirs`,
+ * `pathEnvKey`, `findCodexPath`, `normalizeInput`), and does not depend on how
+ * the runtime prints a function. Reviewed on `@openai/codex-sdk` 0.172.0,
+ * whose `dist/` is byte-identical to 0.167.2; the `codex-sdk-versions` CI job
+ * runs this test on 0.167.2.
+ */
+const REVIEWED_CODEX_SDK_DIST_SHA256 =
+  "340f42940ffd5c7b31e6e11a159517339c048d30577d88cafeac976cd620f6a4";
+
+/** The keys `Thread` passes to `exec.run` on 0.172.0 (`CodexExecArgs`). */
+const REVIEWED_CODEX_EXEC_ARG_KEYS = [
+  "additionalDirectories",
+  "apiKey",
+  "approvalPolicy",
+  "baseUrl",
+  "cyberAccessProgram",
+  "images",
+  "input",
+  "model",
+  "modelReasoningEffort",
+  "networkAccessEnabled",
+  "outputSchemaFile",
+  "sandboxMode",
+  "signal",
+  "skipGitRepoCheck",
+  "threadId",
+  "threadSource",
+  "webSearchEnabled",
+  "webSearchMode",
+  "workingDirectory",
+];
+
+describe("the SDK exec the contained copy mirrors", () => {
+  test("has the reviewed source (a change must re-review the copy, or drop it once stdin errors are handled)", () => {
+    // The file the package resolves to from this test, as the driver loads it.
+    const entry = Bun.resolveSync("@openai/codex-sdk", import.meta.dir);
+    const hash = new Bun.CryptoHasher("sha256")
+      .update(readFileSync(entry))
+      .digest("hex");
+    const changed =
+      hash === REVIEWED_CODEX_SDK_DIST_SHA256
+        ? []
+        : [
+            `@openai/codex-sdk ${entry} changed (sha256 ${hash}): re-review src/agents/driver/codex-sdk-exec.ts against it (argv, env, PATH prepending, spawn options, the stdin write; delete the copy if the SDK now listens for stdin errors), then record the new hash here`,
+          ];
+    expect(changed).toEqual([]);
+  });
+
+  test("receives the reviewed arguments from Thread", async () => {
+    const client = new Codex({ codexPathOverride: "/opt/codex" });
+    let keys: string[] = [];
+    (client as unknown as { exec: unknown }).exec = {
+      // biome-ignore lint/correctness/useYield: records the call, yields nothing.
+      async *run(args: Record<string, unknown>) {
+        keys = Object.keys(args).sort();
+      },
+    };
+    await client.startThread().run("go");
+    expect(keys).toEqual(REVIEWED_CODEX_EXEC_ARG_KEYS);
+  });
+});
+
 describe.skipIf(process.platform === "win32")(
   "ContainedCodexExec sends what the SDK's own exec sends",
   () => {
@@ -86,6 +153,8 @@ describe.skipIf(process.platform === "win32")(
       options: Record<string, unknown>;
       thread: Record<string, unknown>;
       resume?: string;
+      /** Set on the SDK exec as `findCodexPath` would for a bundled binary. */
+      pathDirs?: string[];
       input: string | { type: string; text?: string; path?: string }[];
       outputSchema?: unknown;
     }
@@ -141,6 +210,15 @@ describe.skipIf(process.platform === "win32")(
         thread: { webSearchEnabled: false },
         input: "x",
       },
+      {
+        // The bundled binary's PATH dirs go first; one already on PATH is
+        // not repeated.
+        name: "PATH dirs of a bundled binary",
+        options: {},
+        thread: { model: "gpt-test" },
+        pathDirs: ["/opt/codex-path/bin", "/bin"],
+        input: "x",
+      },
     ];
 
     async function record(
@@ -159,6 +237,10 @@ describe.skipIf(process.platform === "win32")(
           ENV_FILE: envFile,
         },
       } as never);
+      if (testCase.pathDirs) {
+        (client as unknown as { exec: { pathDirs: string[] } }).exec.pathDirs =
+          [...testCase.pathDirs];
+      }
       if (contain) {
         expect(containCodexSdkClient(client)).toBe("contained");
       }
@@ -194,6 +276,11 @@ describe.skipIf(process.platform === "win32")(
         expect(sdk.argv.length).toBeGreaterThan(3);
         expect(contained.argv).toEqual(sdk.argv);
         expect(contained.env).toEqual(sdk.env);
+        if (testCase.pathDirs) {
+          expect(sdk.env).toContain(
+            `PATH=${testCase.pathDirs.join(":")}:/usr/bin`,
+          );
+        }
       });
     }
   },
@@ -217,7 +304,7 @@ describe("containCodexSdkClient", () => {
     expect(containCodexSdkClient(null)).toBe("not-sdk");
   });
 
-  test("reports an exec that lacks any one field of SDK 0.167.2", () => {
+  test("reports an exec that lacks any one field of SDK 0.172.0", () => {
     const fields = {
       executablePath: "/opt/codex",
       pathDirs: [],
@@ -235,7 +322,7 @@ describe("containCodexSdkClient", () => {
     }
   });
 
-  test("reports an exec whose fields differ from SDK 0.167.2", () => {
+  test("reports an exec whose fields differ from SDK 0.172.0", () => {
     const client = { exec: { run() {}, executablePath: "/opt/codex" } };
     expect(containCodexSdkClient(client)).toBe("unknown-shape");
     expect(client.exec).not.toBeInstanceOf(ContainedCodexExec);
@@ -380,7 +467,19 @@ describe("the installed SDK version at run time", () => {
 
   test("is read from the resolved package", () => {
     expect(installedCodexSdkVersion()).toBe(CONTAINED_CODEX_SDK_VERSION);
-    expect(SUPPORTED_CODEX_SDK_VERSIONS).toEqual([CONTAINED_CODEX_SDK_VERSION]);
+    // The optional peer accepts exactly the versions the driver contains.
+    const peer = (
+      JSON.parse(
+        readFileSync(resolve(import.meta.dir, "../../../package.json"), "utf8"),
+      ) as { peerDependencies: Record<string, string> }
+    ).peerDependencies["@openai/codex-sdk"];
+    expect(
+      peer
+        ?.split("||")
+        .map((v) => v.trim())
+        .sort(),
+    ).toEqual([...SUPPORTED_CODEX_SDK_VERSIONS].sort());
+    expect(SUPPORTED_CODEX_SDK_VERSIONS).toContain(CONTAINED_CODEX_SDK_VERSION);
   });
 
   test("another version is reported before the shape of its exec", () => {
@@ -398,7 +497,13 @@ describe("the installed SDK version at run time", () => {
   });
 
   test("an SDK client on another version is not contained", () => {
-    for (const sdkVersion of ["0.167.0", "0.167.1", "0.168.0", undefined]) {
+    for (const sdkVersion of [
+      "0.167.0",
+      "0.167.1",
+      "0.168.0",
+      "0.172.1",
+      undefined,
+    ]) {
       const client = new Codex({ codexPathOverride: "/opt/codex" });
       expect([
         sdkVersion,
@@ -420,10 +525,12 @@ describe("the installed SDK version at run time", () => {
         const report = runVersionHost([installed]);
         expect(report.turns).toBe(0);
         expect(report.codes).toEqual([EXTERNAL_AGENT_DEPENDENCY_MISSING]);
-        expect(report.message).toContain("@openai/codex-sdk 0.167.2");
+        expect(report.message).toContain(
+          "@openai/codex-sdk 0.172.0 or 0.167.2",
+        );
         expect(report.message).toContain(shown);
         expect(report.message).toContain(
-          "npm install @openai/codex-sdk@0.167.2",
+          "npm install @openai/codex-sdk@0.172.0",
         );
         expect(report.message).toContain("allowUncontainedCodexSdk: true");
         expect(report.message).toContain("new CodexCliDriver(...)");
@@ -457,20 +564,22 @@ describe("the installed SDK version at run time", () => {
     ).toThrow(/allowUncontainedCodexSdk must be a boolean/);
   });
 
-  test(
-    "allowUncontainedCodexSdk on 0.167.2 still runs the contained exec, with no warning",
-    () => {
-      const report = runVersionHost(["0.167.2", "allow", normalStub, "2"]);
-      expect(report.codes).toEqual([]);
-      expect(report.exitCodes).toEqual([0, 0]);
-      expect(report.execRuns).toBe(0);
-      expect(report.contained).toBe(true);
-      expect(report.warnings).toEqual([]);
-    },
-    HOST_TIMEOUT_MS,
-  );
+  for (const version of SUPPORTED_CODEX_SDK_VERSIONS) {
+    test(
+      `allowUncontainedCodexSdk on ${version} still runs the contained exec, with no warning`,
+      () => {
+        const report = runVersionHost([version, "allow", normalStub, "2"]);
+        expect(report.codes).toEqual([]);
+        expect(report.exitCodes).toEqual([0, 0]);
+        expect(report.execRuns).toBe(0);
+        expect(report.contained).toBe(true);
+        expect(report.warnings).toEqual([]);
+      },
+      HOST_TIMEOUT_MS,
+    );
+  }
 
-  test("allowUncontainedCodexSdk on 0.167.2 still refuses an exec it cannot contain", async () => {
+  test("allowUncontainedCodexSdk still refuses an injected exec it cannot contain", async () => {
     let started = 0;
     const events = await drain(
       new CodexSdkDriver({

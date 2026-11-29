@@ -11,6 +11,9 @@
  *   and from a bundle of it (`CODEX_EXEC_MODULE`) under Node, which cannot
  *   resolve the source's `.js` import specifiers.
  *   Reports what the turn threw.
+ * - `raw` (Bun or Node): the `sdk` leg without `containCodexSdkClient`, so
+ *   the SDK's own exec runs. Shows whether the SDK still leaves the stdin
+ *   error uncaught.
  * `abortMs` > 0 aborts the turn after that many milliseconds. With mode
  * `break` (`sdk` leg) the host stops reading the turn after its first event
  * and aborts `abortMs` after that, while the child still runs.
@@ -81,7 +84,8 @@ if (leg === "driver") {
     codexPathOverride: stub,
     env: { PATH: "/usr/bin:/bin" },
   });
-  containCodexSdkClient(client);
+  // The `raw` leg keeps the SDK's own exec, to show the fault is still there.
+  if (leg !== "raw") containCodexSdkClient(client);
   try {
     const { events } = await client
       .startThread()

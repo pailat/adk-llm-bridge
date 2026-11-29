@@ -197,6 +197,103 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: scripts/check-examples.sh --audit
 
+  # The Claude suite on both ends of the declared @anthropic-ai/claude-agent-sdk
+  # range: its floor (the `>=` bound) and the latest release inside it. The
+  # devDependency moves with Dependabot, so without the floor leg nothing would
+  # prove the oldest version the range accepts still works. The pinned flag
+  # review test is left out on purpose: it fails on any version other than the
+  # reviewed one, which the main CI job already checks.
+  claude-sdk-range:
+    name: Claude suite (@anthropic-ai/claude-agent-sdk ${{ matrix.claude }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        claude: [lowest, latest]
+    env:
+      CLAUDE_SUITES: >-
+        ./tests/agents/claude
+        ./tests/agents/session-store
+        ./tests/agents/driver/claude-cli-isolation-env.test.ts
+        ./tests/agents/driver/claude-mcp-servers.test.ts
+        ./tests/agents/driver/claude-resume-usage-delta.test.ts
+        ./tests/agents/driver/claude-spill-guard.test.ts
+        ./tests/agents/driver/model-env-drift.test.ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      # --no-save keeps package.json and bun.lock as committed.
+      - name: Install the range's ${{ matrix.claude }} version (not committed)
+        env:
+          WHICH: ${{ matrix.claude }}
+        run: |
+          range=$(node -p 'require("./package.json").peerDependencies["@anthropic-ai/claude-agent-sdk"]')
+          if [ "$WHICH" = lowest ]; then
+            spec=$(node -p 'process.argv[1].match(/>=\s*([^\s<]+)/)[1]' "$range")
+          else
+            # An exact version: a range could keep the locked one.
+            spec=$(npm view "@anthropic-ai/claude-agent-sdk@$range" version --json | node -p 'const v = [JSON.parse(require("fs").readFileSync(0, "utf8"))].flat(); const n = (s) => s.split(".").map(Number); v.sort((a, b) => { const [x, y] = [n(a), n(b)]; return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; }).at(-1)')
+          fi
+          bun add --dev --no-save "@anthropic-ai/claude-agent-sdk@$spec"
+          installed=$(node -p 'require("./node_modules/@anthropic-ai/claude-agent-sdk/package.json").version')
+          echo "Claude Agent SDK ($WHICH of $range): $installed" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$installed" != "$spec" ]; then
+            echo "expected $spec, installed $installed" >&2
+            exit 1
+          fi
+      - run: bun run typecheck:all
+      - run: bun test ${{ env.CLAUDE_SUITES }}
+
+  # The Codex SDK versions in SUPPORTED_CODEX_SDK_VERSIONS other than the
+  # development pin, which the main CI job checks. Each leg proves the version
+  # has the reviewed `dist/` (the hash the contained exec was checked against)
+  # and that the EPIPE fault tests pass on it. The other version-pinned tests
+  # are left out on purpose: they expect the development pin.
+  codex-sdk-versions:
+    name: Codex containment (@openai/codex-sdk ${{ matrix.codex }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        codex: ["0.167.2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      # --no-save keeps package.json and bun.lock as committed.
+      - name: Install @openai/codex-sdk ${{ matrix.codex }} (not committed)
+        env:
+          CODEX: ${{ matrix.codex }}
+        run: |
+          bun add --dev --no-save "@openai/codex-sdk@$CODEX"
+          installed=$(node -p 'require("./node_modules/@openai/codex-sdk/package.json").version')
+          echo "Codex SDK: $installed" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$installed" != "$CODEX" ]; then
+            echo "expected $CODEX, installed $installed" >&2
+            exit 1
+          fi
+      - name: Containment tests
+        run: |
+          bun test ./tests/agents/driver/codex-sdk-exec.test.ts -t "has the reviewed source"
+          bun test ./tests/agents/driver/codex-sdk-epipe.test.ts
+
   # Non-blocking canary: builds @google/adk from google/adk-js `main` (the next
   # release, e.g. 2.6.0, is not on npm until it is published) and runs the full
   # suite against it, so incompatibilities show up before the release lands.
@@ -232,3 +329,101 @@ jobs:
         run: bun add --dev --no-save "@google/adk@file:$ADK_TARBALL"
       # Includes the NodeNext consumer check on the same build.
       - run: bun run ci
+
+  # Non-blocking canary: @google/genai 3.x. @google/adk (2.5.0 and adk-js
+  # main) depends on @google/genai ^2, so the bridge stays on 2.x (see
+  # DEVELOPMENT.md). This job moves ADK main itself to genai 3, then the
+  # bridge, and writes what breaks at each stage to the job summary: the ADK
+  # build, the bridge's type check, then the failing tests.
+  genai-canary:
+    name: genai-canary (@google/genai 3 with @google/adk from main)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Build @google/adk from google/adk-js main with @google/genai 3
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/google/adk-js.git "$RUNNER_TEMP/adk-js"
+          {
+            echo "## @google/genai 3 canary"
+            git -C "$RUNNER_TEMP/adk-js" log -1 --format='ADK canary commit: %H (%s)'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/adk-js"
+          npm ci --ignore-scripts
+          cd core
+          npm install --ignore-scripts --no-audit --no-fund "@google/genai@^3"
+          {
+            echo '- @google/genai in ADK:'
+            echo '```'
+            npm ls @google/genai || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if npm run build > "$RUNNER_TEMP/adk-build.log" 2>&1; then
+            echo "- ADK main builds with @google/genai 3: yes" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "- ADK main builds with @google/genai 3: **no**"
+              echo '```'
+              tail -n 60 "$RUNNER_TEMP/adk-build.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          echo "ADK_TARBALL=$(ls "$RUNNER_TEMP"/google-adk-*.tgz | head -n1)" >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile
+      # --no-save keeps package.json and bun.lock as committed.
+      - name: Install the canary @google/adk and @google/genai 3 (not committed)
+        id: genai3
+        run: |
+          bun add --dev --no-save "@google/adk@file:$ADK_TARBALL" "@google/genai@^3"
+          version=$(node -p 'require("./node_modules/@google/genai/package.json").version')
+          echo "- @google/genai in the bridge: $version" >> "$GITHUB_STEP_SUMMARY"
+          case "$version" in
+            3.*) ;;
+            *)
+              echo "- Install: **@google/genai 3 did not install**; no results below" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+      - name: Type check against @google/genai 3
+        run: |
+          set -o pipefail
+          if bun run typecheck:all 2>&1 | tee "$RUNNER_TEMP/typecheck.log"; then
+            echo "- Bridge type check: passes" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "- Bridge type check: **fails**"
+              echo '```'
+              grep -E 'error TS' "$RUNNER_TEMP/typecheck.log" | head -n 60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      # Runs even when the type check failed, so one run shows both, but only
+      # when genai 3 is installed: otherwise the tests would run on genai 2.
+      - name: Tests against @google/genai 3
+        if: ${{ !cancelled() && steps.genai3.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          if bun test 2>&1 | tee "$RUNNER_TEMP/test.log"; then
+            echo "- Bridge tests: pass" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "- Bridge tests: **fail**"
+              echo '```'
+              grep -E '^\(fail\)' "$RUNNER_TEMP/test.log" | head -n 80
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

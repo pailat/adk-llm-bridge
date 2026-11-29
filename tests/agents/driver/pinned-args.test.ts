@@ -64,6 +64,13 @@ const CLAUDE_OVERRIDES: readonly (readonly string[])[] = [
   ["--cloud", "session_x"],
   ["--teleport"],
   ["--environment", "ccpool_x"],
+  // Claude Code 2.1.332: settings and denied tools read from an initialize
+  // request instead of their flags, and a parked checkout that keeps its own
+  // MCP servers, plugins and hooks.
+  ["--managed-settings-in-initialize"],
+  ["--initialize-fields", "settings,disallowedTools"],
+  ["--initialize-fields=disallowedTools"],
+  ["--hold-repository-while-parked"],
   // Commander expands a cluster of boolean short flags: `-pw` is `-p -w`.
   ["-pw"],
   ["-pvw", "name"],
@@ -113,6 +120,11 @@ const CODEX_OVERRIDES: readonly (readonly string[])[] = [
   ["--not-so-yolo=true"],
   ["--dangerously-bypass-hook-trust"],
   ["--worktree"],
+  // codex-cli 0.172.0: `codex exec` can run the session on an existing app
+  // server, under that server's sandbox and approvals.
+  ["--remote", "ws://127.0.0.1:4500"],
+  ["--remote=ws://127.0.0.1:4500"],
+  ["--remote-auth-token-env", "ACME_TOKEN"],
   ["-c", 'approvals_reviewer="auto_review"'],
   ["-c", 'default_permissions=":workspace"'],
   ["-c", "permissions.open.network=true"],

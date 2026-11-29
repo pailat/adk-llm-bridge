@@ -83,7 +83,7 @@ export const MODEL_ALIAS_DENYLIST: Readonly<
  */
 export const MODEL_ALIAS_DENYLIST_REVIEW = Object.freeze({
   claude:
-    "literals in the Claude Code 2.1.319 bundle (@anthropic-ai/claude-agent-sdk 0.3.319)",
+    "literals in the Claude Code 2.1.332 bundle (@anthropic-ai/claude-agent-sdk 0.3.332)",
   fx: "fx 0.0.16 model ids are provider/model and no router alias was found in the fx documentation or `fx models --json`",
 });
 
@@ -188,7 +188,7 @@ export const CODEX_MODEL_CONFIG_KEYS: readonly string[] = Object.freeze([
 /**
  * Codex config keys that contain `model` but only tune the model, never
  * choose or route it. Reviewed against the `ConfigToml` keys of the
- * `@openai/codex` 0.167.2 binary; a key not found there is dropped from this
+ * `@openai/codex` 0.172.0 binary; a key not found there is dropped from this
  * list, which fails closed.
  *
  * @internal
@@ -266,9 +266,9 @@ export const FX_CLI_MODEL_FLAGS: PinnedFlags = Object.freeze({
  * @internal
  */
 export const MODEL_FLAGS_REVIEW = Object.freeze({
-  claudeCliVersion: "2.1.319",
+  claudeCliVersion: "2.1.332",
   claudeSource: "flag strings in the Claude Code bundle of the Agent SDK",
-  codexCliVersion: "0.167.2",
+  codexCliVersion: "0.172.0",
   codexSource:
     "`codex exec --help` and the config keys read by the @openai/codex binary",
   fxCliVersion: "0.0.16",
@@ -406,7 +406,7 @@ export const CLAUDE_MODEL_ENV_RULE = Object.freeze({
    */
   exceptions: Object.freeze(["ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION"]),
   review:
-    "Claude Code 2.1.319 (@anthropic-ai/claude-agent-sdk 0.3.319): strings of the native binary",
+    "Claude Code 2.1.332 (@anthropic-ai/claude-agent-sdk 0.3.332): strings of the native binary",
 });
 
 /**
@@ -458,7 +458,7 @@ export const FX_MODEL_ENV: readonly string[] = Object.freeze([
  */
 export const MODEL_ENV_REVIEW = Object.freeze({
   claude: CLAUDE_MODEL_ENV_RULE.review,
-  codex: "variable names in the @openai/codex 0.167.2 binary",
+  codex: "variable names in the @openai/codex 0.172.0 binary",
   fx: "fx 0.0.16 environment documentation (model_origin: FX_MODEL) and a probe of the routing variable",
 });
 

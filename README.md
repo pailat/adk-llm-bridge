@@ -62,7 +62,7 @@ Optional peers, only for the features that use them:
 | Run spec, `adk-llm-bridge/workflows/spec` (experimental) | `zod@^4`; zod >= 4 is required by this subpath only |
 | Agent result schemas, `adk-llm-bridge/agents/results` (experimental) | `zod@^4`; required by this subpath only |
 | `ClaudeAgent` | `@anthropic-ai/claude-agent-sdk@">=0.3.319 <0.4"` |
-| `CodexAgent` | `@openai/codex-sdk@0.167.2` (exact); `CodexCliDriver` runs without it |
+| `CodexAgent` | `@openai/codex-sdk@0.172.0` (exact; 0.167.2 is still accepted); `CodexCliDriver` runs without it |
 | `FxAgent` | the `fx` CLI on `PATH` (no peer dependency) |
 | `ScriptWorkflowAgent` | `quickjs-emscripten-core@">=0.32.0 <0.33.0"` and `@jitl/quickjs-wasmfile-release-sync@">=0.32.0 <0.33.0"` |
 

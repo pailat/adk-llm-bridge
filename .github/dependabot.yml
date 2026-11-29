@@ -5,7 +5,25 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # @google/adk (2.5.0 and adk-js main) depends on @google/genai ^2; the
+    # genai-canary CI job tries 3.x instead (see DEVELOPMENT.md).
+    ignore:
+      - dependency-name: "@google/genai"
+        update-types: ["version-update:semver-major"]
     groups:
+      # The agent SDKs move together in one pull request, so the full CI
+      # (the version-bump review tests, the Codex exec guard and fault tests,
+      # the Claude range legs) runs on the combination. A dependency joins
+      # the first group it matches, so this group comes first. Dependabot
+      # bumps the devDependencies only: the exact Codex peer and the Claude
+      # peer floor in package.json move by hand, after the review tests ask.
+      agent-sdks:
+        patterns:
+          - "@anthropic-ai/claude-agent-sdk"
+          - "@openai/codex-sdk"
+          - "@google/adk"
+          - "@google/genai"
+          - "@opentelemetry/api"
       dev-tooling:
         dependency-type: development
         update-types: [minor, patch]
