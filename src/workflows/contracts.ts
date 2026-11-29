@@ -98,18 +98,20 @@ export interface WorkflowStepUsage {
   /**
    * Summed visible output tokens (`candidatesTokenCount`). Reasoning is left
    * out wherever the provider reports it apart (OpenAI-compatible providers,
-   * AI Gateway and OpenRouter included, and Gemini) and is in
-   * `reasoningOutputTokens`. Anthropic reports no split, so there it includes
-   * the thinking tokens. The billed output is
+   * AI Gateway and OpenRouter included, Anthropic, and Gemini) and is in
+   * `reasoningOutputTokens`. An Anthropic response that reports no
+   * `thinking_tokens` keeps its thinking here. The billed output is
    * `completionTokens + (reasoningOutputTokens ?? 0)`.
    */
   completionTokens: number;
   /**
    * Summed reasoning (thinking) output tokens (`thoughtsTokenCount`, from
-   * OpenAI `completion_tokens_details.reasoning_tokens` or Gemini). Not part of
+   * OpenAI `completion_tokens_details.reasoning_tokens`, Anthropic
+   * `output_tokens_details.thinking_tokens` or Gemini). Not part of
    * `completionTokens`, and counted against `maxOutputTokens`. Absent when no
-   * model call of the step reported one (an Anthropic step, an
-   * `ExternalAgent` step) and in results saved before it existed.
+   * model call of the step reported one (an `ExternalAgent` step, an
+   * Anthropic response without `thinking_tokens`) and in results saved
+   * before it existed.
    */
   reasoningOutputTokens?: number;
   /**

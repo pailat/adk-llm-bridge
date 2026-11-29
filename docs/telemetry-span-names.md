@@ -27,7 +27,9 @@ The bridge adds `gen_ai.provider.name`, `gen_ai.response.model`,
 those calls. ADK sets the token counts on that span from the bridge's
 `usageMetadata`: `gen_ai.usage.output_tokens` is candidates plus thoughts and
 `gen_ai.usage.reasoning.output_tokens` is `thoughtsTokenCount`, the part of
-the output spent on reasoning (absent on Anthropic, which reports no split).
+the output spent on reasoning (Anthropic's
+`output_tokens_details.thinking_tokens`; absent when the response reports no
+reasoning count).
 
 The `ExternalAgent` spans set `gen_ai.provider.name` to the runtime's provider
 id (`claude`, `codex`, `fx`), and still set the deprecated

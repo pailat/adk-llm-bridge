@@ -3,21 +3,24 @@
 - **`WorkflowStepUsage.reasoningOutputTokens`** and
   **`AgentInvocationUsage.reasoningOutputTokens`** sum the reasoning
   (thinking) tokens the providers report (`thoughtsTokenCount`: OpenAI-compatible
-  `completion_tokens_details.reasoning_tokens`, Gemini `thoughtsTokenCount`).
+  `completion_tokens_details.reasoning_tokens`, Anthropic
+  `output_tokens_details.thinking_tokens`, Gemini `thoughtsTokenCount`).
   `completionTokens` never included them on those providers, so a reasoning
   step looked cheaper than it was billed: an AI Gateway step that reported
   4,339 completion tokens was billed 12,000 output tokens, 7,661 of them
   reasoning. The billed output is now
   `completionTokens + (reasoningOutputTokens ?? 0)`. The field is absent when
-  no call reported reasoning (Anthropic counts thinking inside
-  `completionTokens`) and in results saved before it existed. Existing fields
+  no call reported reasoning (an Anthropic response without `thinking_tokens`
+  keeps its thinking inside `completionTokens`) and in results saved before
+  it existed. Existing fields
   keep their meaning, and their TSDoc now says exactly what each counts.
 - **`WorkflowStepResult.outputSettings`** and
   **`AgentInvocationResult.outputSettings`** record, for each `LlmAgent` that
   sent a model response (even one without usage), its configured
   `maxOutputTokens` and reasoning (`thinkingConfig`, or `"provider-default"`
   for either when unset), on successful steps too. With no agent cap and an
-  Anthropic model instance, `maxOutputTokens` is the `max_tokens` that
+  Anthropic model instance (the agent's own, or the one a sub-agent without a
+  `model` inherits from its parent), `maxOutputTokens` is the `max_tokens` that
   instance sends (its `maxTokens`, the global `maxTokens`, or 4,096); an
   Anthropic model name string still records `"provider-default"`. They are the configured
   values, not always the sent ones: Anthropic raises `max_tokens` above the
@@ -33,6 +36,15 @@
 
 ### Changed
 
+- **Anthropic `usageMetadata`**: when the response reports
+  `usage.output_tokens_details.thinking_tokens` (streaming and not), it is
+  now `thoughtsTokenCount`, and `candidatesTokenCount` is
+  `output_tokens - thinking_tokens` (at least 0), the visible output, as on
+  the other providers. `totalTokenCount` stays prompt + `output_tokens`, and
+  candidates plus thoughts is still `output_tokens`. Responses without
+  `thinking_tokens` are unchanged (`candidatesTokenCount` is `output_tokens`).
+  The README, TSDoc and telemetry doc said Anthropic reports no split; they
+  now describe the field.
 - **`totalTokens`** of step and invocation usage: for a response that reports
   no `totalTokenCount`, it was prompt + completion and is now prompt +
   completion + reasoning, matching what providers that report a total count.

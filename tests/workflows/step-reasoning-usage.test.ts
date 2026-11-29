@@ -46,16 +46,21 @@ class RawLlm extends BaseLlm {
   }
 }
 
-/** An Anthropic model with an instance `maxTokens` that yields one response. */
+/**
+ * An Anthropic model with an instance `maxTokens` that yields one response
+ * per call, in order (the last one again once they run out).
+ */
 class RawAnthropic extends AnthropicLlm {
-  constructor(
-    maxTokens: number,
-    readonly response: LlmResponse,
-  ) {
+  private calls = 0;
+  readonly responses: readonly LlmResponse[];
+  constructor(maxTokens: number, ...responses: LlmResponse[]) {
     super({ model: "claude-acme", apiKey: "acme-test-key", maxTokens });
+    this.responses = responses;
   }
   override async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
-    yield this.response;
+    const index = Math.min(this.calls++, this.responses.length - 1);
+    const response = this.responses[index];
+    if (response) yield response;
   }
 }
 
@@ -182,7 +187,30 @@ describe("reasoning tokens in step usage", () => {
     ).toBe(usage?.totalTokens ?? -1);
   });
 
-  test("Anthropic reports thinking inside output_tokens, so the field stays absent", async () => {
+  test("Anthropic thinking_tokens are split out of output_tokens", async () => {
+    const response = convertAnthropicResponse({
+      id: "m",
+      type: "message",
+      role: "assistant",
+      model: "claude-acme",
+      content: [{ type: "text", text: "done" }],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 12_000,
+        output_tokens_details: { thinking_tokens: 7_661 },
+      },
+    } as never);
+    const result = await runStep(writer(response));
+    expect(result.completed[0]?.result.usage).toMatchObject({
+      completionTokens: 4_339,
+      reasoningOutputTokens: 7_661,
+      totalTokens: 12_100,
+    });
+  });
+
+  test("Anthropic without output_tokens_details keeps thinking in completionTokens", async () => {
     const response = convertAnthropicResponse({
       id: "m",
       type: "message",
@@ -374,6 +402,56 @@ describe("output settings on every step", () => {
           finishReason: "MAX_TOKENS" as never,
         }),
       }),
+    );
+    expect(cut.failed[0]?.failure.error).toMatchObject({
+      code: "WORKFLOW_STEP_INCOMPLETE",
+      details: { maxOutputTokens: 8_192 },
+    });
+  });
+
+  test("a sub-agent without a model records the cap of the Anthropic instance it inherits", async () => {
+    const reply: LlmResponse = {
+      content: { role: "model", parts: [{ text: "Acme report" }] },
+      finishReason: "STOP" as never,
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+    };
+    // The parent hands the turn to the child, which sends with the parent's
+    // instance; the parent sets its own cap, so only the child inherits 8,192.
+    const transfer: LlmResponse = {
+      content: {
+        role: "model",
+        parts: [
+          {
+            functionCall: {
+              id: "call-1",
+              name: "transfer_to_agent",
+              args: { agent_name: "child" },
+            },
+          },
+        ],
+      },
+      finishReason: "STOP" as never,
+    };
+    const parent = (childReply: LlmResponse) =>
+      new LlmAgent({
+        name: "parent",
+        model: new RawAnthropic(8_192, transfer, childReply),
+        generateContentConfig: { maxOutputTokens: 100 },
+        subAgents: [new LlmAgent({ name: "child" })],
+      });
+
+    const ok = await runStep(parent(reply));
+    expect(ok.completed[0]?.result.outputSettings).toEqual([
+      { author: "parent", maxOutputTokens: 100, reasoning: "provider-default" },
+      {
+        author: "child",
+        maxOutputTokens: 8_192,
+        reasoning: "provider-default",
+      },
+    ]);
+
+    const cut = await runStep(
+      parent({ ...reply, finishReason: "MAX_TOKENS" as never }),
     );
     expect(cut.failed[0]?.failure.error).toMatchObject({
       code: "WORKFLOW_STEP_INCOMPLETE",

@@ -51,17 +51,19 @@ export interface AgentInvocationUsage {
    * Summed `candidatesTokenCount`: the visible output (text and tool calls).
    * It leaves out reasoning wherever the provider reports reasoning apart
    * (OpenAI-compatible providers, AI Gateway and OpenRouter included, and
-   * Gemini); see `reasoningOutputTokens`. Anthropic reports no split, so
-   * there it holds the thinking tokens too. The billed output is
-   * `completionTokens + (reasoningOutputTokens ?? 0)`.
+   * Gemini, and Anthropic); see `reasoningOutputTokens`. An Anthropic
+   * response that reports no `thinking_tokens` keeps its thinking here. The
+   * billed output is `completionTokens + (reasoningOutputTokens ?? 0)`.
    */
   completionTokens: number;
   /**
    * Summed reasoning (thinking) output tokens, `thoughtsTokenCount`: OpenAI
-   * `completion_tokens_details.reasoning_tokens` or Gemini
-   * `thoughtsTokenCount`. Not part of `completionTokens`, and counted against
-   * `maxOutputTokens`. Absent when no event in the run reported one, such as
-   * an Anthropic run, whose thinking is inside `completionTokens`.
+   * `completion_tokens_details.reasoning_tokens`, Anthropic
+   * `output_tokens_details.thinking_tokens` or Gemini `thoughtsTokenCount`.
+   * Not part of `completionTokens`, and counted against `maxOutputTokens`.
+   * Absent when no event in the run reported one (such as an Anthropic
+   * response without `thinking_tokens`, whose thinking is then inside
+   * `completionTokens`).
    */
   reasoningOutputTokens?: number;
   /**
@@ -271,7 +273,9 @@ export interface AgentInvocationOutputSettings {
   author: string;
   /**
    * `generateContentConfig.maxOutputTokens`. When the agent sets none and its
-   * `model` is an Anthropic instance, the `max_tokens` that instance sends
+   * `model` is an Anthropic instance (its own, or for an agent without a
+   * `model` the one it inherits from the nearest `LlmAgent` ancestor that
+   * sets one), the `max_tokens` that instance sends
    * instead: its `maxTokens`, else the global Anthropic `maxTokens`, else
    * 4,096. Otherwise `"provider-default"`: the bridge sends no cap and the
    * provider decides. An Anthropic agent whose `model` is a name string (such
@@ -993,12 +997,33 @@ function countOutputSettings(
  * The output cap an `LlmAgent` configures: its
  * `generateContentConfig.maxOutputTokens`, else the cap its model instance
  * always sends (the Anthropic instance or global `maxTokens`), else
- * `undefined`.
+ * `undefined`. An agent without a model uses the model instance it inherits,
+ * as ADK's `canonicalModel` does; a model name string is not resolved.
  */
 function outputCap(agent: LlmAgent): number | undefined {
   const cap = agent.generateContentConfig?.maxOutputTokens;
   if (typeof cap === "number" && Number.isFinite(cap) && cap >= 0) return cap;
-  return defaultMaxOutputTokens(agent.model);
+  return defaultMaxOutputTokens(inheritedModel(agent));
+}
+
+/**
+ * The model an `LlmAgent` sends with: its own `model`, else the `model` of
+ * the nearest `LlmAgent` ancestor that sets one (ADK's `canonicalModel`
+ * order). Unlike `canonicalModel` it never builds a model from a name string,
+ * so it returns the string itself.
+ */
+function inheritedModel(agent: LlmAgent): unknown {
+  let current: BaseAgent | undefined = agent;
+  while (current) {
+    if (isLlmAgent(current)) {
+      const model: unknown = current.model;
+      if (isBaseLlm(model) || (typeof model === "string" && model)) {
+        return model;
+      }
+    }
+    current = current.parentAgent;
+  }
+  return undefined;
 }
 
 /**
