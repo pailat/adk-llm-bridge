@@ -94,23 +94,37 @@ that would start with `-` (a negative integer in a leading slot) is
 refused too. No issue message holds a param value. A param set to
 `undefined` counts as absent, so its default fills it.
 
-The child is spawned with exactly `command.env`, so a bare `argv[0]` is not
-looked up on the host's `PATH` unless `PATH` is in `envNames`. Pass
-`programPath`, the absolute path the host resolved `argv[0]` to: its base
-name must be the bare `argv[0]` (or it must equal an absolute one), it
+The child is spawned with exactly `command.env`, so a bare `argv[0]` is
+never spawned as is: the child would look it up on whatever `PATH` it gets.
+Pass `programPath`, the absolute path the host resolved `argv[0]` to: its
+base name must be the bare `argv[0]` (or it must equal an absolute one), it
 becomes `argv[0]` of the command, and when the run pinned a program record
 its file digest is checked against the pin, so the binary spawned is the
-binary pinned. `programPath` is required when the run pinned a program
-record for a bare `argv[0]`. For an absolute `argv[0]` with a pinned
+binary pinned. `programPath` is required for every bare `argv[0]`, with a
+pinned program record or without. For an absolute `argv[0]` with a pinned
 program record, the file at `argv[0]` is hashed even when `programPath` is
-omitted. The run's directory for the cwd must be absolute: an empty or
-relative one is refused, since it would resolve against the host process's
-directory.
+omitted. Without a program record only the program's path is bound, not
+its bytes: pin a record to refuse a replaced binary. `hostProgramDigest`
+hashes at most `maxBytes` (1 GiB) and throws `RangeError` past it. The
+run's directory for the cwd must be absolute: an empty or relative one is
+refused, since it would resolve against the host process's directory.
+
+An unknown param is reported by count, at path `params`, never by name: a
+request key is untrusted and could be a pasted secret.
+
+The program file is hashed when `resolveHostCommand` runs and spawned later
+by the host, so a file replaced in between runs unchecked. Keep programs
+where the agent cannot write (outside the project root, the lane worktree
+and the run directory) and spawn right after `resolveHostCommand` returns.
+These are library checks: the host calls `checkHostCommandPins` when a
+worker claims a run and `resolveHostCommand` on each call, with the
+contract it has now. A command the host no longer has never reaches
+`resolveHostCommand`, so the claim check is where a removal is reported.
 
 | Code | When |
 |------|------|
 | `HOST_COMMAND_INVALID` | The contract breaks a rule above |
-| `HOST_COMMAND_PARAM_UNKNOWN` | A request param the contract does not declare |
+| `HOST_COMMAND_PARAM_UNKNOWN` | Request params the contract does not declare, counted, not named |
 | `HOST_COMMAND_PARAM_MISSING` | A required param is absent |
 | `HOST_COMMAND_PARAM_INVALID` | A value of the wrong type, outside its enum, range or format, with a leading `-` or a control character |
 | `HOST_COMMAND_CWD_UNAVAILABLE` | The run has no directory for the cwd, such as no lane, or it is empty, relative or holds a control character |
@@ -120,7 +134,7 @@ directory.
 | `HOST_COMMAND_VERSION_CHANGED` | The contract version changed |
 | `HOST_COMMAND_PIN_CHANGED` | The contract digest changed |
 | `HOST_COMMAND_PROGRAM_CHANGED` | The program's version or digest changed, only one side has a program record, or the file at `programPath` (or an absolute `argv[0]`) no longer has the pinned digest |
-| `HOST_COMMAND_PROGRAM_UNRESOLVED` | `programPath` is missing for a pinned bare program, not absolute, not the contract's program, or the pinned program file is unreadable |
+| `HOST_COMMAND_PROGRAM_UNRESOLVED` | `programPath` is missing for a bare program, not absolute, not the contract's program, or the pinned program file is unreadable or over `maxBytes` |
 
 The values of `envNames` are the secrets to give
 [`scanForLeaks`](agent-result-schemas.md#post-run-leak-scan) after the step.

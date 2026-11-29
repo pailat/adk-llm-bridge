@@ -6,6 +6,12 @@ const MAX_SECRETS = 256;
 const MAX_SECRET_BYTES = 8_192;
 /** Longest secret name. */
 const MAX_SECRET_NAME_LENGTH = 128;
+/**
+ * Most bytes of all the searched forms of all the secrets together, which
+ * bounds the automaton's states: 256 values of 8 KiB of plain characters
+ * fit, values whose encoded forms grow several times do not.
+ */
+const MAX_PATTERN_BYTES = 4 * 1024 * 1024;
 
 const DEFAULT_MIN_SECRET_LENGTH = 8;
 const DEFAULT_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
@@ -56,8 +62,12 @@ export type LeakScanSourceKind = "output" | "transcript" | "file";
 
 /**
  * Form in which a secret value was found: as is (`raw`), escaped inside a
- * JSON string (`json`), or percent-encoded (`url`). An encoding equal to
- * the raw form is not searched twice.
+ * JSON string (`json`: as `JSON.stringify` writes it, or with non-ASCII as
+ * `\uXXXX` in either hex case, each with or without `/` as `\/`), or
+ * percent-encoded (`url`: as `encodeURIComponent` or a form body with `+`
+ * for a space writes it, in either hex case). An encoding equal to another
+ * form is not searched twice; hex of mixed case in one value is not
+ * searched.
  *
  * @experimental
  */
@@ -77,10 +87,11 @@ export interface LeakScanSource {
    */
   readonly path: string;
   /**
-   * The content: text (scanned as UTF-8), bytes, or chunks of either, read
-   * one at a time, so a large file can be streamed. A value split across
-   * chunks is still found. An iterable that throws marks the source
-   * incomplete.
+   * The content: text (scanned as UTF-8), bytes, or a synchronous iterable
+   * of chunks of either, read one at a time, so a large file can be
+   * streamed, such as from a generator over `readSync`. A value split
+   * across chunks is still found, a character split between two text
+   * chunks too. An iterable that throws marks the source incomplete.
    */
   readonly content: string | Uint8Array | Iterable<string | Uint8Array>;
 }
@@ -318,8 +329,10 @@ const encoder = new TextEncoder();
  *
  * @param input - The secrets, the sources, the baseline and the limits.
  * @returns Whether the run passes, the findings and the counts.
- * @throws TypeError when the secrets break their limits or repeat a name,
- * or a limit is not a positive integer. Those are the host's errors.
+ * @throws TypeError when the secrets break their limits (their searched
+ * forms together are also bounded at 4 MiB, checked before any source is
+ * read) or repeat a name, or a limit is not a positive integer. Those are
+ * the host's errors.
  *
  * @example
  * ```ts
@@ -436,9 +449,25 @@ export function scanForLeaks(input: LeakScanInput): LeakScanResult {
       stopped = "total-limit";
     } else {
       try {
+        // A high surrogate ending a text chunk waits for its low half in
+        // the next one, so a character split across chunks is one value.
+        let held = "";
         for (const chunk of chunksOf(source.content)) {
-          scanBytes(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
+          if (typeof chunk === "string") {
+            const text = held + chunk;
+            const last = text.charCodeAt(text.length - 1);
+            const split = last >= 0xd800 && last <= 0xdbff;
+            held = split ? text.slice(-1) : "";
+            scanBytes(encoder.encode(split ? text.slice(0, -1) : text));
+          } else {
+            if (held !== "") scanBytes(encoder.encode(held));
+            held = "";
+            if (stopped === undefined) scanBytes(chunk);
+          }
           if (stopped !== undefined) break;
+        }
+        if (held !== "" && stopped === undefined) {
+          scanBytes(encoder.encode(held));
         }
       } catch {
         stopped = "unreadable";
@@ -573,6 +602,7 @@ function buildAutomaton(
   const skipped: string[] = [];
   const patterns: Pattern[] = [];
   const encoded: Uint8Array[] = [];
+  let patternBytes = 0;
   for (const secret of secrets) {
     const { name, value } = secret;
     if (
@@ -605,17 +635,14 @@ function buildAutomaton(
       skipped.push(name);
       continue;
     }
-    const forms = new Map<string, LeakScanEncoding>([[value, "raw"]]);
-    const json = JSON.stringify(value).slice(1, -1);
-    if (!forms.has(json)) forms.set(json, "json");
-    const url = percentEncode(value);
-    if (url !== undefined && !forms.has(url)) forms.set(url, "url");
-    // Percent-encoding is case-insensitive in its hex digits; some tools
-    // emit `%2f` where `encodeURIComponent` emits `%2F`.
-    const lower = url?.replace(/%[0-9A-F]{2}/gu, (hex) => hex.toLowerCase());
-    if (lower !== undefined && !forms.has(lower)) forms.set(lower, "url");
-    for (const [text, encoding] of forms) {
+    for (const [text, encoding] of formsOf(value)) {
       const bytes = text === value ? raw : encoder.encode(text);
+      patternBytes += bytes.length;
+      if (patternBytes > MAX_PATTERN_BYTES) {
+        throw new TypeError(
+          `scanForLeaks: the secrets' search forms are over ${MAX_PATTERN_BYTES} bytes in total`,
+        );
+      }
       let innerNewlines = 0;
       for (let index = 0; index < bytes.length - 1; index++) {
         if (bytes[index] === NEWLINE) innerNewlines += 1;
@@ -632,6 +659,46 @@ function buildAutomaton(
   return { automaton: compile(patterns, encoded), skipped };
 }
 
+/**
+ * The distinct forms a value is searched in, each with its encoding: as
+ * is; escaped in a JSON string as `JSON.stringify` writes it, with non-ASCII
+ * as `\uXXXX` in either hex case (as Python and PHP write it), each with or
+ * without `/` escaped as `\/`; percent-encoded as `encodeURIComponent` and
+ * as a form body (`+` for a space) write it, each in either hex case. Hex
+ * mixed in case within one value is not searched.
+ */
+function formsOf(value: string): Map<string, LeakScanEncoding> {
+  const forms = new Map<string, LeakScanEncoding>([[value, "raw"]]);
+  const add = (text: string | undefined, encoding: LeakScanEncoding): void => {
+    if (text !== undefined && !forms.has(text)) forms.set(text, encoding);
+  };
+  const json = JSON.stringify(value).slice(1, -1);
+  // A character past U+FFFF is two `\u` escapes, one per surrogate.
+  const ascii = json.replace(/[^\p{ASCII}]/gu, (char) =>
+    Array.from(
+      { length: char.length },
+      (_, index) =>
+        `\\u${char.charCodeAt(index).toString(16).padStart(4, "0")}`,
+    ).join(""),
+  );
+  const asciiUpper = ascii.replace(
+    /\\u[0-9a-f]{4}/gu,
+    (sequence) => `\\u${sequence.slice(2).toUpperCase()}`,
+  );
+  for (const text of [json, ascii, asciiUpper]) {
+    add(text, "json");
+    add(text.replaceAll("/", "\\/"), "json");
+  }
+  for (const text of [percentEncode(value), formEncode(value)]) {
+    add(text, "url");
+    add(
+      text?.replace(/%[0-9A-F]{2}/gu, (hex) => hex.toLowerCase()),
+      "url",
+    );
+  }
+  return forms;
+}
+
 function percentEncode(value: string): string | undefined {
   try {
     return encodeURIComponent(value);
@@ -639,6 +706,11 @@ function percentEncode(value: string): string | undefined {
     // A lone surrogate has no UTF-8 form to percent-encode.
     return undefined;
   }
+}
+
+function formEncode(value: string): string | undefined {
+  if (percentEncode(value) === undefined) return undefined;
+  return new URLSearchParams([["", value]]).toString().slice(1);
 }
 
 function compile(

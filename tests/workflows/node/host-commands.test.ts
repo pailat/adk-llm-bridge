@@ -28,6 +28,9 @@ const TEST: HostCommandContract = {
   envNames: ["ACME_API_KEY", "ACME_REGION"],
 };
 
+/** Where the host resolved the bare `bun` of {@link TEST}. */
+const BUN = "/usr/bin/bun";
+
 const LINT: HostCommandContract = {
   id: "acme-lint",
   version: "3",
@@ -264,6 +267,7 @@ describe("resolveHostCommand", () => {
   test("fills each slot inside its own element and passes only the named env", () => {
     const result = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: { path: "tests/billing two.test.ts", timeout: 90 },
       dirs: DIRS,
@@ -274,7 +278,7 @@ describe("resolveHostCommand", () => {
       command: {
         id: "acme-test",
         argv: [
-          "bun",
+          BUN,
           "test",
           "tests/billing two.test.ts",
           "--timeout=90",
@@ -299,6 +303,7 @@ describe("resolveHostCommand", () => {
   ])("refuses a param with %s", (_label, params) => {
     const result = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params,
       dirs: DIRS,
@@ -312,6 +317,7 @@ describe("resolveHostCommand", () => {
   test("refuses an unknown or a missing param, and a value outside the enum", () => {
     const unknown = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: { path: "a.ts", shell: "bash" },
       dirs: DIRS,
@@ -320,8 +326,26 @@ describe("resolveHostCommand", () => {
     expect(unknown.ok ? [] : codes(unknown.issues)).toEqual([
       "HOST_COMMAND_PARAM_UNKNOWN",
     ]);
+    // A request key is untrusted: it may be a pasted secret, so no issue repeats it.
+    const pasted = "acme-pasted-secret-0123456789";
+    const leaky = resolveHostCommand({
+      contract: TEST,
+      programPath: BUN,
+      pins,
+      params: { path: "a.ts", [pasted]: true },
+      dirs: DIRS,
+      hostEnv,
+    });
+    expect(leaky.ok ? [] : leaky.issues).toEqual([
+      expect.objectContaining({
+        code: "HOST_COMMAND_PARAM_UNKNOWN",
+        path: "params",
+      }),
+    ]);
+    expect(JSON.stringify(leaky)).not.toContain(pasted);
     const missing = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: {},
       dirs: DIRS,
@@ -392,6 +416,7 @@ describe("resolveHostCommand", () => {
     const offsetPins = pinHostCommands([{ contract: offset }]);
     const negative = resolveHostCommand({
       contract: offset,
+      programPath: "/usr/bin/acme",
       pins: offsetPins,
       params: { n: -3 },
       dirs: DIRS,
@@ -405,13 +430,14 @@ describe("resolveHostCommand", () => {
     ]);
     const positive = resolveHostCommand({
       contract: offset,
+      programPath: "/usr/bin/acme",
       pins: offsetPins,
       params: { n: 3 },
       dirs: DIRS,
       hostEnv,
     });
     expect(positive.ok ? positive.command.argv : []).toEqual([
-      "acme",
+      "/usr/bin/acme",
       "--shift",
       "3",
       "--at=3",
@@ -421,13 +447,14 @@ describe("resolveHostCommand", () => {
   test("an explicit undefined param is absent: the default fills it", () => {
     const result = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: { path: "a.ts", timeout: undefined, bail: undefined },
       dirs: DIRS,
       hostEnv,
     });
     expect(result.ok ? result.command.argv : result.issues).toEqual([
-      "bun",
+      BUN,
       "test",
       "a.ts",
       "--timeout=30",
@@ -435,6 +462,7 @@ describe("resolveHostCommand", () => {
     ]);
     const required = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: { path: undefined },
       dirs: DIRS,
@@ -448,6 +476,7 @@ describe("resolveHostCommand", () => {
   test("refuses a lane cwd when the run has no lane", () => {
     const result = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: { path: "a.ts" },
       dirs: { projectRoot: DIRS.projectRoot },
@@ -466,6 +495,7 @@ describe("resolveHostCommand", () => {
   ])("refuses a %s run directory as the cwd", (_label, laneWorktree) => {
     const result = resolveHostCommand({
       contract: TEST,
+      programPath: BUN,
       pins,
       params: { path: "a.ts" },
       dirs: { ...DIRS, laneWorktree },
@@ -515,6 +545,19 @@ describe("hostProgramDigest", () => {
 
   test("throws when the program cannot be read", () => {
     expect(() => hostProgramDigest("/nonexistent/acme-lint")).toThrow();
+  });
+
+  test("throws past its size limit instead of reading on", () => {
+    dir = mkdtempSync(join(tmpdir(), "acme-program-"));
+    const file = join(dir, "acme-lint");
+    writeFileSync(file, Buffer.alloc(2 * 1024 * 1024 + 1, 0x41));
+    expect(() =>
+      hostProgramDigest(file, { maxBytes: 2 * 1024 * 1024 }),
+    ).toThrow(RangeError);
+    expect(hostProgramDigest(file, { maxBytes: 2 * 1024 * 1024 + 1 })).toBe(
+      hostProgramDigest(file),
+    );
+    expect(() => hostProgramDigest(file, { maxBytes: 0 })).toThrow(TypeError);
   });
 });
 
@@ -628,6 +671,28 @@ describe("resolveHostCommand: program path", () => {
     const missing = run();
     expect(missing.ok ? [] : codes(missing.issues)).toEqual([
       "HOST_COMMAND_PROGRAM_UNRESOLVED",
+    ]);
+  });
+
+  test("refuses a bare program without its resolved path, though no program is pinned", () => {
+    const pins = pinHostCommands([{ contract: BARE }]);
+    const run = (programPath?: string) =>
+      resolveHostCommand({
+        contract: BARE,
+        ...(programPath === undefined ? {} : { programPath }),
+        pins,
+        params: {},
+        dirs: DIRS,
+        hostEnv: { PATH: "/tmp/acme-planted" },
+      });
+    const bare = run();
+    expect(bare.ok ? [] : codes(bare.issues)).toEqual([
+      "HOST_COMMAND_PROGRAM_UNRESOLVED",
+    ]);
+    const resolved = run("/usr/local/bin/acme-check");
+    expect(resolved.ok ? resolved.command.argv : resolved.issues).toEqual([
+      "/usr/local/bin/acme-check",
+      "--all",
     ]);
   });
 

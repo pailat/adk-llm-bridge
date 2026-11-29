@@ -56,6 +56,8 @@ if (!parsed.ok) {
 | `CHANGED_PATH_REFUSAL_CODES` | `CHANGED_PATH_INVALID`, `CHANGED_PATH_OUTSIDE_ALLOWED_PATHS` |
 | `checkStepWrites({ owns, claimed, actual, ... })` | After a step: the files it changed against the paths it owns and the files its result claims; `{ ok, refusals }` |
 | `STEP_WRITE_REFUSAL_CODES` | The seven codes of `checkStepWrites`, frozen |
+| `scanForLeaks({ secrets, sources, ... })` | After a step: its outputs, transcripts and changed files searched for secret values; `{ ok, findings, counts, ... }`, see [post-run leak scan](#post-run-leak-scan) |
+| `LEAK_SCAN_FINDING_CODES` | The four codes of `scanForLeaks`, frozen |
 
 The JSON Schemas are written out by hand and use only `type`, `enum`,
 `properties`, `required`, `additionalProperties`, `items` and `minimum`.
@@ -230,18 +232,22 @@ const scan = scanForLeaks({
 if (!scan.ok) stopBeforeGate(scan.findings);
 ```
 
-Each value is searched as is, escaped inside a JSON string and
-percent-encoded (with upper- or lowercase hex digits), over the UTF-8 bytes
-of each source. One Aho-Corasick pass
+Each value is searched as is, escaped inside a JSON string (as
+`JSON.stringify` writes it, or with non-ASCII as `\uXXXX` in either hex
+case as Python and PHP write it, each with or without `/` escaped as `\/`)
+and percent-encoded (as `encodeURIComponent` or a form body with `+` for a
+space writes it, in either hex case), over the UTF-8 bytes of each source.
+Hex of mixed case within one value is not searched. One Aho-Corasick pass
 finds every value at once, so the time is linear in the bytes read, whatever
-the secrets; a source can be passed as chunks, and a value split across
-chunks is still found. Values shorter than `minSecretLength` (8) are not
-searched and are listed by name in `skippedSecrets`. Each source path is
-scanned too, since the agent names the files it changes: every finding of
-a source reports its path with each value replaced by `[NAME]` (for
-example `notes/[ACME_API_KEY].txt`), while the baseline is matched against
-the original path. The result holds paths, secret names, lines and counts,
-never a value.
+the secrets. A source can be passed as a synchronous iterable of chunks
+(such as a generator over `readSync`); a value split across chunks is still
+found, a character split between two text chunks too. Values shorter than
+`minSecretLength` (8) are not searched and are listed by name in
+`skippedSecrets`. Each source path is scanned too, since the agent names
+the files it changes: every finding of a source reports its path with each
+value replaced by `[NAME]` (for example `notes/[ACME_API_KEY].txt`), while
+the baseline is matched against the original path. The result holds paths,
+secret names, lines and counts, never a value.
 
 | Code | Severity | When |
 |------|----------|------|
@@ -256,5 +262,7 @@ default); with `failClosed: false` the findings are the same and `ok` is
 `findingsTruncated` is set; the scan also keeps at most `maxFindings` hits
 per source while reading, so its memory stays bounded however many times a
 value repeats. `counts.found`, `counts.known` and the gate still cover
-every occurrence, including the dropped ones. More than 256 secrets, a repeated name or a value over
-8 KiB throws `TypeError`.
+every occurrence, including the dropped ones. More than 256 secrets, a
+repeated name, a value over 8 KiB, or searched forms over 4 MiB for all the
+secrets together (values whose encoded forms grow several times) throws
+`TypeError` before any source is read.

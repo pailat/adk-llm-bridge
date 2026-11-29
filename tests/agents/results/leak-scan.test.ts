@@ -129,6 +129,66 @@ describe("scanForLeaks: hits", () => {
     ).toEqual(["dist/bundle.js:2", "b.bin:4"]);
   });
 
+  test("finds a value whose surrogate pair is split across text chunks", () => {
+    const emoji = "acme-key-\u{1F511}-0123456789";
+    const cut = emoji.indexOf("\u{1F511}") + 1;
+    const scan = scanForLeaks({
+      secrets: [{ name: "ACME_EMOJI", value: emoji }],
+      sources: [
+        source("file", "a.txt", ["x ", emoji.slice(0, cut), emoji.slice(cut)]),
+        // A lone high surrogate at the end of the last chunk is still read.
+        source("file", "b.txt", ["y ", "\uD83D"]),
+      ],
+    });
+    expect(scan.findings).toEqual([
+      expect.objectContaining({ path: "a.txt", secret: "ACME_EMOJI" }),
+    ]);
+    expect(scan.counts.bytes).toBe(2 + 24 + 2 + 3);
+  });
+
+  test("finds the JSON forms other serializers write: ASCII escapes and an escaped slash", () => {
+    const value = "acme-pässwörd/0123456789";
+    const ascii = "acme-p\\u00e4ssw\\u00f6rd/0123456789";
+    const slashed = "acme-pässwörd\\/0123456789";
+    const both = "acme-p\\u00e4ssw\\u00f6rd\\/0123456789";
+    const upper = "acme-p\\u00E4ssw\\u00F6rd/0123456789";
+    const scan = scanForLeaks({
+      secrets: [{ name: "ACME_UMLAUT", value }],
+      sources: [ascii, slashed, both, upper].map((text, index) =>
+        source("output", `out-${index}.json`, `{"k":"${text}"}`),
+      ),
+    });
+    expect(
+      scan.findings.map((finding) =>
+        "encoding" in finding ? `${finding.path}:${finding.encoding}` : "",
+      ),
+    ).toEqual([
+      "out-0.json:json",
+      "out-1.json:json",
+      "out-2.json:json",
+      "out-3.json:json",
+    ]);
+  });
+
+  test("finds the form-encoded value, with `+` for spaces and either hex case", () => {
+    const value = "acme pass (0123456789)!";
+    const form = new URLSearchParams({ t: value }).toString().slice(2);
+    expect(form).toContain("+");
+    const lower = form.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase());
+    const scan = scanForLeaks({
+      secrets: [{ name: "ACME_FORM", value }],
+      sources: [
+        source("transcript", "a.log", `POST t=${form}`),
+        source("transcript", "b.log", `POST t=${lower}`),
+      ],
+    });
+    expect(
+      scan.findings.map((finding) =>
+        "encoding" in finding ? `${finding.path}:${finding.encoding}` : "",
+      ),
+    ).toEqual(["a.log:url", "b.log:url"]);
+  });
+
   test("reports the line where a multi-line value starts", () => {
     const pem = "-----BEGIN ACME KEY-----\nAAAA1111\n-----END ACME KEY-----";
     const scan = scanForLeaks({
@@ -460,6 +520,38 @@ describe("scanForLeaks: bounds", () => {
         sources: [],
       }),
     ).toThrow(TypeError);
+  });
+
+  test("refuses secrets whose search forms are over the total budget, before reading", () => {
+    // Each value of spaces is 8 KiB raw and 24 KiB in each percent form.
+    const wide = Array.from({ length: 256 }, (_, index) => ({
+      name: `ACME_${index}`,
+      value: `${index}`.padEnd(8_192, " "),
+    }));
+    let read = false;
+    function* content(): Generator<string> {
+      read = true;
+      yield "x";
+    }
+    expect(() =>
+      scanForLeaks({
+        secrets: wide,
+        sources: [source("file", "a", content())],
+      }),
+    ).toThrow(TypeError);
+    expect(read).toBe(false);
+  });
+
+  test("the largest secrets of plain characters stay within the budget", () => {
+    const secrets = Array.from({ length: 256 }, (_, index) => ({
+      name: `ACME_${index}`,
+      value: `${index}`.padEnd(8_192, "k"),
+    }));
+    const scan = scanForLeaks({
+      secrets,
+      sources: [source("file", "a", `x${secrets[200]?.value}x`)],
+    });
+    expect(scan.counts.found).toBe(1);
   });
 
   test("runs in linear time on input built against a naive search", () => {

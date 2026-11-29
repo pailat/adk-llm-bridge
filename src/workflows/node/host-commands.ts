@@ -25,6 +25,7 @@ const MAX_ENV_NAMES = 32;
 const MAX_STRING_VALUE = 1_024;
 const MAX_PROGRAM_VERSION = 256;
 const PROGRAM_READ_CHUNK = 1024 * 1024;
+const DEFAULT_MAX_PROGRAM_BYTES = 1024 * 1024 * 1024;
 
 /**
  * Symbolic working directories of a host command, resolved per run: the
@@ -276,8 +277,8 @@ export interface ResolveHostCommandInput {
    * `PATH` lookup: its base name must be a bare `argv[0]`, or it must equal
    * an absolute one. It becomes `argv[0]` of the command, so the child does
    * not look the program up again with the env it gets, and its digest is
-   * checked against the pinned program record. Required when the run
-   * pinned a program record and `argv[0]` is a bare name.
+   * checked against the pinned program record. Required when `argv[0]` is
+   * a bare name.
    */
   readonly programPath?: string;
   /** The run's pins, as stored when it started. */
@@ -496,12 +497,17 @@ export function checkHostCommandPins(
  * character are refused; defaults are filled. Each `{slot}` is replaced in
  * its own element. The cwd is the run's directory for the symbolic cwd,
  * which must be absolute. The env holds only the contract's env names that
- * the host env has, so the child does not look a bare program up on the
- * host's `PATH`: pass `programPath`, which becomes `argv[0]` and whose
- * digest is checked against the pinned program record. An absolute
- * `argv[0]` with a pinned program record is hashed even without
- * `programPath`. A param set to `undefined` is absent. No issue message
- * holds a param value.
+ * the host env has, so a bare `argv[0]` is never spawned as is, since the
+ * child would look it up on whatever `PATH` it gets: pass `programPath`,
+ * which becomes `argv[0]` and whose digest is checked against the pinned
+ * program record. An absolute `argv[0]` with a pinned program record is
+ * hashed even without `programPath`. Without a program record only the
+ * path is bound, not the file's bytes. A param set to `undefined` is
+ * absent. No issue message holds a param value or an unknown param name.
+ *
+ * The file is hashed here and run later by the host, so a file replaced in
+ * between runs unchecked: keep the program where the agent cannot write,
+ * and spawn right after this returns.
  *
  * @param input - The contract, the run's pins, the params, the run's
  * directories and the host env.
@@ -544,17 +550,17 @@ export function resolveHostCommand(
   const declared = contract.params ?? {};
   const values: Record<string, string | number | boolean> = {};
   const request = isRecord(input.params) ? input.params : {};
-  for (const name of Object.keys(request)) {
-    if (!Object.hasOwn(declared, name)) {
-      issues.push(
-        paramIssue(
-          "HOST_COMMAND_PARAM_UNKNOWN",
-          contract.id,
-          name,
-          "is not a param of the command",
-        ),
-      );
-    }
+  // A request key is untrusted, maybe a pasted secret: count, never name it.
+  const unknown = Object.keys(request).filter(
+    (name) => !Object.hasOwn(declared, name),
+  ).length;
+  if (unknown > 0) {
+    issues.push({
+      code: "HOST_COMMAND_PARAM_UNKNOWN",
+      commandId: contract.id,
+      path: "params",
+      message: `the request has ${unknown} param${unknown === 1 ? "" : "s"} ${contract.id} does not declare`,
+    });
   }
   for (const [name, spec] of Object.entries(declared)) {
     // An own property set to `undefined` is absent, so the default fills it.
@@ -630,24 +636,44 @@ export function resolveHostCommand(
  * Digest of a program file, for {@link HostCommandProgram}.
  *
  * @remarks
- * `sha256:` and the hex SHA-256 of the file's bytes, read in 1 MiB chunks.
- * Pass the path the host will run, after its own `PATH` lookup; symlinks
- * are followed.
+ * `sha256:` and the hex SHA-256 of the file's bytes, read in 1 MiB chunks,
+ * at most `maxBytes` of them. Pass the path the host will run, after its
+ * own `PATH` lookup; symlinks are followed.
  *
  * @param path - Path to the program file.
+ * @param options - `maxBytes`: the largest file it hashes, 1 GiB by
+ * default.
  * @returns The digest.
- * @throws The file system error when the file cannot be read.
+ * @throws The file system error when the file cannot be read, a
+ * `RangeError` when it is over `maxBytes`, and a `TypeError` when
+ * `maxBytes` is not a positive integer.
  *
  * @experimental
  */
-export function hostProgramDigest(path: string): string {
+export function hostProgramDigest(
+  path: string,
+  options: { readonly maxBytes?: number } = {},
+): string {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_PROGRAM_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new TypeError(
+      "hostProgramDigest: maxBytes must be a positive integer",
+    );
+  }
   const hash = createHash("sha256");
   const buffer = Buffer.allocUnsafe(PROGRAM_READ_CHUNK);
   const fd = openSync(path, "r");
   try {
+    let total = 0;
     for (;;) {
       const read = readSync(fd, buffer, 0, buffer.length, null);
       if (read === 0) break;
+      total += read;
+      if (total > maxBytes) {
+        throw new RangeError(
+          `hostProgramDigest: the program is over ${maxBytes} bytes`,
+        );
+      }
       hash.update(buffer.subarray(0, read));
     }
   } finally {
@@ -1061,9 +1087,9 @@ function pinDrift(
 
 /**
  * The program to spawn: the host's resolved path when given, checked
- * against `argv[0]`; otherwise `argv[0]` itself. When the run pinned a
- * program record, the file at that path (an absolute `argv[0]` counts) is
- * hashed against its digest.
+ * against `argv[0]`; otherwise an absolute `argv[0]` itself. A bare
+ * `argv[0]` needs the resolved path. When the run pinned a program record,
+ * the file at that path is hashed against its digest.
  */
 function programOf(
   contract: HostCommandContract,
@@ -1079,10 +1105,10 @@ function programOf(
   });
   let path: string;
   if (programPath === undefined) {
-    if (pin.program === undefined) return literal;
+    // A bare name would be looked up on whatever `PATH` the child gets.
     if (!isAbsolute(literal)) {
       return unresolved(
-        `${contract.id} pins a program run by bare name; pass the path the host resolved`,
+        `${contract.id} runs a program by bare name; pass the path the host resolved`,
       );
     }
     // The path is known, so the file is hashed against the pin.
