@@ -568,7 +568,7 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     },
   );
 
-  test("a repeated answer to a call the workflow already resumed with runs only the step agent", async () => {
+  test("a repeated answer to a call the workflow already resumed with is the workflow's to reject", async () => {
     const ask = new AskAgent();
     const workflow = new WorkflowAgent({
       name: "flow",
@@ -579,12 +579,14 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     await turn(START);
     const second = await turn(ANSWER);
 
-    const retried = await turn(ANSWER);
+    const retried = turn(ANSWER);
 
     expect(typesOf(second, "flow")).toContain("workflow_completed");
-    expect(typesOf(retried, "flow")).toEqual([]);
-    expect(retried.at(-1)?.author).toBe("ask");
-    expect(ask.calls).toBe(3);
+    // As in a non-resumable app: the stale answer never reaches the agent.
+    await expect(retried).rejects.toMatchObject({
+      code: "WORKFLOW_INPUT_MISMATCH",
+    });
+    expect(ask.calls).toBe(2);
   });
 
   test("the routing decision waits for the first iteration", async () => {
