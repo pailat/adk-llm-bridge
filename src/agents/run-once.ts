@@ -20,7 +20,7 @@ import {
   EXTERNAL_AGENT_RUN_METADATA_KEY,
   type ExternalAgentRunReport,
 } from "./events.js";
-import type { ExternalAgent } from "./external-agent.js";
+import { ExternalAgent } from "./external-agent.js";
 
 /**
  * Machine-readable classification of a failed {@link AgentRunOutcome}: the
@@ -91,7 +91,9 @@ export interface AgentRunUsage {
   /**
    * `true` when a run this outcome covers reported no usable cost: the
    * agent's own (even when `costUsd` holds its sub-agents' costs), a
-   * delegated external run, or a delegated model call. A spend ledger must
+   * delegated external run (also one that ended without a run report: it
+   * threw, was aborted or timed out, or only reported an error), or a
+   * delegated model call. A spend ledger must
    * then treat the spend as unknown. Absent otherwise.
    */
   costUnknown?: true;
@@ -494,7 +496,9 @@ function usageOf(
 /**
  * The costs of delegated sub-agent runs: every final event of another
  * author with a run report (an external run) or with model usage (a model
- * call), and whether one of them has no usable cost.
+ * call), and whether one of them has no usable cost. A delegation to an
+ * external agent (or to an agent the tree does not hold) that no run report
+ * of that agent follows is unmeasured spend, so it is unknown too.
  */
 function delegatedCosts(
   agent: ExternalAgent,
@@ -502,7 +506,21 @@ function delegatedCosts(
 ): { delegated: AgentRunDelegatedCost[]; unknown: boolean } {
   const delegated: AgentRunDelegatedCost[] = [];
   let unknown = false;
+  // Delegated external runs still waiting for their run report, by agent.
+  const pending = new Map<string, number>();
   for (const event of events) {
+    const target = delegationTarget(event);
+    if (target !== undefined && reportsRuns(agent, target)) {
+      pending.set(target, (pending.get(target) ?? 0) + 1);
+    }
+    if (
+      !event.partial &&
+      event.author &&
+      event.customMetadata?.[EXTERNAL_AGENT_RUN_METADATA_KEY]
+    ) {
+      const waiting = pending.get(event.author) ?? 0;
+      if (waiting > 0) pending.set(event.author, waiting - 1);
+    }
     if (event.partial || !event.author || event.author === agent.name) {
       continue;
     }
@@ -524,7 +542,37 @@ function delegatedCosts(
       unknown = true;
     }
   }
+  for (const waiting of pending.values()) {
+    if (waiting > 0) unknown = true;
+  }
   return { delegated, unknown };
+}
+
+/**
+ * The agent a delegation event starts: the target of a transfer (the
+ * gateway's native delegation shape, or an ADK tool's transfer) or of a
+ * `run_adk_subagent` call. The gateway emits it before the target runs, so
+ * it is there even when the target dies before emitting an event.
+ */
+function delegationTarget(event: Event): string | undefined {
+  const transfer = event.actions?.transferToAgent;
+  if (typeof transfer === "string" && transfer) return transfer;
+  for (const part of event.content?.parts ?? []) {
+    const call = part.functionCall;
+    if (call?.name !== "run_adk_subagent") continue;
+    const name = call.args?.agentName;
+    if (typeof name === "string" && name) return name;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a run of `name` ends with a run report: an external agent of the
+ * tree, or an agent the tree does not hold (fails closed).
+ */
+function reportsRuns(agent: ExternalAgent, name: string): boolean {
+  const target = agent.findAgent(name);
+  return !target || target instanceof ExternalAgent;
 }
 
 function isUsableCost(value: unknown): value is number {

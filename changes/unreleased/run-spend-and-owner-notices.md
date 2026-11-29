@@ -10,7 +10,9 @@
   ledger may count too much, never too little. Delegated sub-agents count
   too: `runExternalAgentOnce` now reports `usage.delegated` (each
   sub-agent run's cost, scope and session id) and `usage.costUnknown`
-  (the agent or a sub-agent ran without a usable cost), and the ledger adds
+  (the agent or a sub-agent ran without a usable cost, or a delegated
+  external sub-agent ended without a run report: it threw, was aborted or
+  timed out, or only reported an error), and the ledger adds
   each delegated cost in its own scope or closes the budget. A run that
   `ClaudeAgentSdkDriver` refused with `CLAUDE_MAX_BUDGET_INVALID` before it
   started counts as 0, so raising the limit reopens the budget. Nothing is
@@ -29,7 +31,9 @@
   `InMemoryRunSpendStore` keeps it in memory.
 - **`OwnerNotificationHook`** (`adk-llm-bridge/workflows`) tells a run's
   owner when a step waits for them (`need`, from `step_waiting`, once per
-  step attempt and call ids), when the run settled (`settled`: `completed`
+  question: once per call ids of an execution, however many nested
+  workflows forward it, and again only on a new attempt of the step that
+  asked), when the run settled (`settled`: `completed`
   from `workflow_completed`; `cancelled` from an `error` event with code
   `WORKFLOW_ABORTED`, else `failed`, never with the error message; a nested
   workflow's end, which shares its parent's execution id, does not settle

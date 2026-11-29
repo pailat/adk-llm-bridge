@@ -7,6 +7,7 @@ import {
   createEvent,
   InvocationContext,
   PluginManager,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from "@google/adk";
 import { defineWorkflow } from "../../../src/workflows/definition.js";
 import type { WorkflowEvent } from "../../../src/workflows/events.js";
@@ -36,7 +37,10 @@ function recorder(): OwnerNotifier & { notices: OwnerNotice[] } {
   };
 }
 
-const waiting = (timestamp: number, stepId = "review"): WorkflowEvent => ({
+const waiting = (
+  timestamp: number,
+  stepId = "review",
+): Extract<WorkflowEvent, { type: "step_waiting" }> => ({
   ...base,
   type: "step_waiting",
   timestamp,
@@ -114,6 +118,32 @@ describe("OwnerNotificationHook", () => {
         functionCallIds: ["call-1"],
         at: 10,
       },
+    ]);
+  });
+
+  test("the same question forwarded by a parent step is one need notice", async () => {
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });
+    const inner = { ...waiting(10), workflowId: "acme-inner", attempt: 1 };
+    // The parent's delegating step reports the same call ids, in another
+    // order and on its own attempt.
+    const outer = {
+      ...waiting(11, "delegate"),
+      attempt: 3,
+      functionCallIds: ["call-2", "call-1"],
+    };
+    const both = { ...inner, functionCallIds: ["call-1", "call-2"] };
+    expect((await hook.observe(both))?.status).toBe("sent");
+    expect((await hook.observe(outer))?.reason).toBe("duplicate");
+    // A new attempt of the step that asked asks again.
+    expect((await hook.observe({ ...both, attempt: 2 }))?.status).toBe("sent");
+    // The parent forwarding that new attempt still sends nothing.
+    expect(
+      (await hook.observe({ ...outer, attempt: 4, timestamp: 12 }))?.reason,
+    ).toBe("duplicate");
+    expect(notifier.notices.map((n) => [n.workflowId, n.kind])).toEqual([
+      ["acme-inner", "need"],
+      ["acme-inner", "need"],
     ]);
   });
 
@@ -398,6 +428,35 @@ class HangingAgent extends BaseAgent {
   protected async *runLiveImpl() {}
 }
 
+/** A step agent that asks the user for input. */
+class AskingAgent extends BaseAgent {
+  constructor(name: string) {
+    super({ name });
+  }
+
+  protected async *runAsyncImpl(context: InvocationContext) {
+    yield createEvent({
+      invocationId: context.invocationId,
+      author: this.name,
+      content: {
+        role: "model",
+        parts: [
+          {
+            functionCall: {
+              id: "acme-ask-1",
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: { message: "approve?" },
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ["acme-ask-1"],
+    });
+  }
+
+  protected async *runLiveImpl() {}
+}
+
 /** The workflow events of one real run; a failed run's error is swallowed. */
 async function runEvents(
   agent: BaseAgent,
@@ -574,6 +633,65 @@ describe("OwnerNotificationHook with real runs", () => {
       status: "cancelled",
       workflowId: "acme-parent",
     });
+  });
+
+  test("a question inside two nested workflows is one need notice", async () => {
+    const asker = new AskingAgent("acme_asker");
+    const innermost = new WorkflowAgent({
+      name: "acme_innermost",
+      subAgents: [asker],
+      definition: defineWorkflow({
+        id: "acme-innermost",
+        version: "1",
+        handler: async (ctx) =>
+          (await ctx.run({ id: "ask", agentName: "acme_asker", input: "x" }))
+            .output,
+      }),
+    });
+    const middle = new WorkflowAgent({
+      name: "acme_middle",
+      subAgents: [innermost],
+      definition: defineWorkflow({
+        id: "acme-middle",
+        version: "1",
+        handler: async (ctx) =>
+          (
+            await ctx.run({
+              id: "innermost",
+              agentName: "acme_innermost",
+              input: "x",
+            })
+          ).output,
+      }),
+    });
+    const events = await runEvents(
+      new WorkflowAgent({
+        name: "acme_flow",
+        subAgents: [middle],
+        definition: defineWorkflow({
+          id: "acme-parent",
+          version: "1",
+          handler: async (ctx) =>
+            (
+              await ctx.run({
+                id: "middle",
+                agentName: "acme_middle",
+                input: "x",
+              })
+            ).output,
+        }),
+      }),
+    );
+    // Each nesting level reports the wait.
+    expect(
+      events.filter((event) => event.type === "step_waiting").length,
+    ).toBeGreaterThanOrEqual(3);
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });
+    await observeAll(hook, events);
+    expect(notifier.notices.map((n) => [n.kind, n.workflowId])).toEqual([
+      ["need", "acme-innermost"],
+    ]);
   });
 
   test("a failed nested workflow settles only its parent's execution", async () => {

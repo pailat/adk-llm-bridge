@@ -372,7 +372,14 @@ export class OwnerNotificationHook {
   readonly #onError: OwnerNotificationHookConfig["onError"];
   readonly #active = new Map<string, ActiveExecution>();
   readonly #lastStallNotice = new Map<string, number>();
-  readonly #needsSent = new Set<string>();
+  /**
+   * Needs asked, by execution and call ids: the workflow and step that asked
+   * first, and the attempts it asked on.
+   */
+  readonly #needsSent = new Map<
+    string,
+    { origin: string; attempts: Set<number> }
+  >();
 
   /**
    * @param config - Owner, notifier and stall timings.
@@ -452,14 +459,20 @@ export class OwnerNotificationHook {
         return undefined;
       case "step_waiting": {
         this.#touch(event, at);
+        // One question, however many nesting levels forward it: the parent's
+        // delegating step reports the nested step's call ids under the same
+        // execution id. Only the step that asked first may ask again, on a
+        // new attempt.
         const key = [
           event.executionId,
-          event.workflowId,
-          event.stepId,
-          event.attempt,
-          ...event.functionCallIds,
+          ...[...event.functionCallIds].sort(),
         ].join("\u0000");
-        if (this.#needsSent.has(key)) {
+        const origin = [event.workflowId, event.stepId].join("\u0000");
+        const asked = this.#needsSent.get(key);
+        if (
+          asked !== undefined &&
+          (asked.origin !== origin || asked.attempts.has(event.attempt))
+        ) {
           return {
             status: "skipped",
             reason: "duplicate",
@@ -467,6 +480,11 @@ export class OwnerNotificationHook {
             executionId: event.executionId,
           };
         }
+        // Reserved before the send, so the forwarded copy observed while it
+        // is in flight is a duplicate; a failed send frees it again.
+        const record = asked ?? { origin, attempts: new Set<number>() };
+        record.attempts.add(event.attempt);
+        remember(this.#needsSent, key, record);
         const result = await this.#send({
           ...common,
           kind: "need",
@@ -476,7 +494,10 @@ export class OwnerNotificationHook {
           waitingFor: event.kind,
           functionCallIds: [...event.functionCallIds],
         });
-        if (result.status === "sent") remember(this.#needsSent, key);
+        if (result.status !== "sent") {
+          record.attempts.delete(event.attempt);
+          if (record.attempts.size === 0) this.#needsSent.delete(key);
+        }
         return result;
       }
       default:
@@ -628,9 +649,9 @@ function positive(value: number, name: string): number {
   return value;
 }
 
-function remember(set: Set<string>, key: string): void {
-  set.add(key);
-  if (set.size > MAX_TRACKED) {
-    set.delete(set.values().next().value as string);
+function remember<T>(map: Map<string, T>, key: string, value: T): void {
+  map.set(key, value);
+  if (map.size > MAX_TRACKED) {
+    map.delete(map.keys().next().value as string);
   }
 }

@@ -28,7 +28,23 @@ function child(completed: Completed): ExternalAgent {
   });
 }
 
-function parent(completed: Completed, subAgent: ExternalAgent): ExternalAgent {
+/** A child whose driver runs `run`, which may end without `completed`. */
+function dyingChild(
+  run: () => AsyncGenerator<ExternalAgentEvent>,
+): ExternalAgent {
+  return new ExternalAgent({
+    name: "acme_writer",
+    provider: CLAUDE_PROVIDER,
+    permissions: { mode: "workspace-write", allowNetwork: false },
+    driver: { providerId: CLAUDE_PROVIDER.id, run },
+  });
+}
+
+function parent(
+  completed: Completed,
+  subAgent: ExternalAgent,
+  delegations = 1,
+): ExternalAgent {
   return new ExternalAgent({
     name: "acme_lead",
     provider: CLAUDE_PROVIDER,
@@ -38,10 +54,12 @@ function parent(completed: Completed, subAgent: ExternalAgent): ExternalAgent {
     driver: {
       providerId: CLAUDE_PROVIDER.id,
       async *run(request: ExternalAgentRunRequest) {
-        await request.toolGateway?.runSubAgent({
-          agentName: subAgent.name,
-          task: "write it",
-        });
+        for (let count = 0; count < delegations; count++) {
+          await request.toolGateway?.runSubAgent({
+            agentName: subAgent.name,
+            task: "write it",
+          });
+        }
         yield { type: "output", content: "lead done" };
         yield completed;
       },
@@ -137,6 +155,76 @@ describe("delegated spend", () => {
     // usage.costUsd holds only the child's cost.
     expect(outcome.usage.costUsd).toBeCloseTo(0.1, 10);
     expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("a child that throws before completing makes the cost unknown", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          yield { type: "output", content: "half written" };
+          throw new Error("acme writer crashed");
+        }),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.costUsd).toBeCloseTo(0.2, 10);
+    expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("a child that only yields an error makes the cost unknown", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          yield { type: "error", message: "acme writer failed" };
+        }),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("a child that ends silently makes the cost unknown", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          yield* [];
+        }),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("a second delegation that dies makes the cost unknown", async () => {
+    let calls = 0;
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          calls++;
+          if (calls > 1) throw new Error("acme writer crashed");
+          yield { type: "output", content: "written" };
+          yield paidChild;
+        }),
+        2,
+      ),
+      { prompt: "lead" },
+    );
+    expect(calls).toBe(2);
+    expect(outcome.usage.delegated).toHaveLength(1);
+    expect(outcome.usage.costUnknown).toBe(true);
+  });
+
+  test("two measured delegations keep the cost known", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(leadRun, child(paidChild), 2),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.delegated).toHaveLength(2);
+    expect(outcome.usage.costUnknown).toBeUndefined();
   });
 
   test("a run with no delegation has neither field", async () => {
