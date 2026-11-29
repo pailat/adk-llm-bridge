@@ -200,6 +200,7 @@ export type {
   ExternalAgentProviderId,
 } from "./provider/schema.js";
 export type {
+  AgentRunDelegatedCost,
   AgentRunErrorKind,
   AgentRunFailureCause,
   AgentRunOutcome,
@@ -228,6 +229,28 @@ export type {
   SessionStore,
   SessionStoreEntry,
 } from "./session-store/types.js";
+export type {
+  FileSystemRunSpendStoreOptions,
+  RunSpendDelegatedEntry,
+  RunSpendEntry,
+  RunSpendErrorCode,
+  RunSpendLedgerOptions,
+  RunSpendSessionTotal,
+  RunSpendState,
+  RunSpendStore,
+} from "./spend/run-spend-ledger.js";
+export {
+  FileSystemRunSpendStore,
+  InMemoryRunSpendStore,
+  RunSpendError,
+  RunSpendLedger,
+  runSpendEntryOf,
+  SPEND_BUDGET_EXHAUSTED,
+  SPEND_BUDGET_INVALID,
+  SPEND_COST_UNKNOWN,
+  SPEND_STATE_INVALID,
+  SPEND_STORE_UNAVAILABLE,
+} from "./spend/run-spend-ledger.js";
 export type {
   AdkToolActions,
   AdkToolBridge,

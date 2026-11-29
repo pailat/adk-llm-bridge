@@ -1,16 +1,26 @@
-import { type Event, InvocationContext, PluginManager } from "@google/adk";
+import {
+  type BaseAgent,
+  type Event,
+  InvocationContext,
+  PluginManager,
+} from "@google/adk";
 import type { Content } from "@google/genai";
-import { CACHE_CREATION_METADATA_KEY } from "../converters/cache-usage.js";
+import {
+  CACHE_CREATION_METADATA_KEY,
+  COST_METADATA_KEY,
+} from "../converters/cache-usage.js";
 import {
   type AgentInvocationErrorKind,
   AgentInvocationGateway,
   type AgentInvocationResult,
 } from "../runtime/agent-invocation-gateway.js";
+import { describeAgentKind } from "../runtime/agent-kind.js";
 import { parseJson } from "../utils/json.js";
 import {
   ClaudeAgentSdkDriver,
   claudeSdkSessionStateKey,
 } from "./driver/claude-agent-sdk.js";
+import { CLAUDE_MAX_BUDGET_INVALID } from "./driver/claude-run-caps.js";
 import { CodexSdkDriver } from "./driver/codex-sdk.js";
 import { FxCliDriver, fxSessionStateKey } from "./driver/fx-cli.js";
 import {
@@ -85,6 +95,39 @@ export interface AgentRunUsage {
    * `"run"` when they cover this run only. Absent when the driver did not say.
    */
   scope?: "run" | "session";
+  /**
+   * One entry per run of a delegated sub-agent, nested sub-agents included:
+   * those that reported a run report or a cost, in event order, then one
+   * without `costUsd` for each delegated external run that ended without a
+   * run report. A Claude sub-agent run that its `maxBudgetUsd` refused
+   * before it started (`CLAUDE_MAX_BUDGET_INVALID`, nothing else emitted)
+   * costs 0. Each is in its own scope: with the agent's scope `"run"` (or
+   * none), `costUsd` above already sums the run-scoped ones, never the
+   * session-scoped ones; with scope `"session"` it holds none of them.
+   * Absent when no sub-agent ran.
+   */
+  delegated?: readonly AgentRunDelegatedCost[];
+  /**
+   * `true` when a run this outcome covers reported no usable cost: the
+   * agent's own (even when `costUsd` holds its sub-agents' costs), a
+   * delegated external run (also one that ended without a run report: it
+   * threw, was aborted or timed out, or only reported an error), or a
+   * delegated model call. A spend ledger must
+   * then treat the spend as unknown. Absent otherwise.
+   */
+  costUnknown?: true;
+}
+
+/** What one delegated sub-agent run cost; see {@link AgentRunUsage.delegated}. */
+export interface AgentRunDelegatedCost {
+  /** The sub-agent that ran. */
+  agentName: string;
+  /** US dollars it reported, in `scope`. Absent when it reported none or no run report. */
+  costUsd?: number;
+  /** `"session"` for its runtime session's total so far, `"run"` for this run only. Absent when not said. */
+  scope?: "run" | "session";
+  /** Its runtime session, when reported. */
+  sessionId?: string;
 }
 
 /** Result of {@link runExternalAgentOnce}; failures are reported, not thrown. */
@@ -267,7 +310,7 @@ function toOutcome(
   const text = answer?.text ?? "";
   const base: AgentRunOutcome = {
     text,
-    usage: usageOf(result, own),
+    usage: usageOf(agent, result, own),
     ...(sessionId ? { sessionId } : {}),
   };
   if (result.error && !recovered(result, report, answer)) {
@@ -446,6 +489,7 @@ function recovered(
 }
 
 function usageOf(
+  agent: ExternalAgent,
   result: AgentInvocationResult,
   { report, event }: OwnRunReport,
 ): AgentRunUsage {
@@ -455,12 +499,165 @@ function usageOf(
   // "session" both are the agent's own report, as one scope.
   const session = report.scope === "session";
   const costUsd = session ? report.costUsd : usage.costUsd;
+  const { delegated, unknown } = delegatedCosts(agent, result.events);
   return {
     ...(costUsd !== undefined ? { costUsd } : {}),
     ...(report.turns !== undefined ? { turns: report.turns } : {}),
     tokens: session ? ownTokens(event) : gatewayTokens(usage),
     ...(report.scope ? { scope: report.scope } : {}),
+    ...(delegated.length > 0 ? { delegated } : {}),
+    ...(unknown || !isUsableCost(report.costUsd)
+      ? { costUnknown: true as const }
+      : {}),
   };
+}
+
+/**
+ * The costs of delegated sub-agent runs: every final event of another
+ * author with a run report (an external run) or with model usage (a model
+ * call), and whether one of them has no usable cost. A delegation that no
+ * run report of each agent it must hear from follows (see
+ * {@link expectedReporters}) is unmeasured spend, so it is unknown too. A
+ * sub-agent run its budget refused before it started (see
+ * {@link isBudgetRefusal}) is its report, at a cost of 0. Every unknown
+ * cost is listed, without `costUsd`, so a run with one never has an empty
+ * `delegated`.
+ */
+function delegatedCosts(
+  agent: ExternalAgent,
+  events: readonly Event[],
+): { delegated: AgentRunDelegatedCost[]; unknown: boolean } {
+  const delegated: AgentRunDelegatedCost[] = [];
+  // Delegated external runs still waiting for their run report, by agent.
+  const pending = new Map<string, number>();
+  // Authors that emitted an event since their last delegation started.
+  const active = new Set<string>();
+  const settle = (author: string): void => {
+    const waiting = pending.get(author) ?? 0;
+    if (waiting > 0) pending.set(author, waiting - 1);
+  };
+  for (const event of events) {
+    const target = delegationTarget(event);
+    if (target !== undefined) {
+      for (const name of expectedReporters(agent, target)) {
+        pending.set(name, (pending.get(name) ?? 0) + 1);
+        active.delete(name);
+      }
+    }
+    const author = event.author;
+    if (event.partial || !author) continue;
+    const report = runReportOf(event);
+    if (author === agent.name) {
+      if (report !== undefined) settle(author);
+      continue;
+    }
+    const cost = event.customMetadata?.[COST_METADATA_KEY];
+    if (report !== undefined) {
+      settle(author);
+      delegated.push({
+        agentName: author,
+        ...(isUsableCost(report.costUsd) ? { costUsd: report.costUsd } : {}),
+        ...(report.scope ? { scope: report.scope } : {}),
+        ...(report.sessionId ? { sessionId: report.sessionId } : {}),
+      });
+    } else if ((pending.get(author) ?? 0) > 0 && isBudgetRefusal(event)) {
+      // Refused before it started, unless it already did something.
+      if (!active.has(author)) {
+        settle(author);
+        delegated.push({ agentName: author, costUsd: 0, scope: "run" });
+      }
+    } else if (isUsableCost(cost)) {
+      delegated.push({ agentName: author, costUsd: cost, scope: "run" });
+    } else if (event.usageMetadata) {
+      // A model call that reported tokens but no cost.
+      delegated.push({ agentName: author });
+    }
+    active.add(author);
+  }
+  for (const [agentName, waiting] of pending) {
+    for (let count = 0; count < waiting; count++) delegated.push({ agentName });
+  }
+  return {
+    delegated,
+    unknown: delegated.some((entry) => !isUsableCost(entry.costUsd)),
+  };
+}
+
+/** The run report an external agent's run put on its event, if any. */
+function runReportOf(event: Event): ExternalAgentRunReport | undefined {
+  const value = event.customMetadata?.[EXTERNAL_AGENT_RUN_METADATA_KEY];
+  return value && typeof value === "object"
+    ? (value as ExternalAgentRunReport)
+    : undefined;
+}
+
+/**
+ * The error event `ClaudeAgentSdkDriver` ends a run with when its
+ * `maxBudgetUsd` refused it before `query()` was called: no spend.
+ */
+function isBudgetRefusal(event: Event): boolean {
+  return (
+    event.errorCode === CLAUDE_MAX_BUDGET_INVALID &&
+    event.usageMetadata === undefined
+  );
+}
+
+/**
+ * The agent a delegation event starts: the target of a transfer (the
+ * gateway's native delegation shape, or an ADK tool's transfer) or of a
+ * `run_adk_subagent` call. The gateway emits it before the target runs, so
+ * it is there even when the target dies before emitting an event.
+ */
+function delegationTarget(event: Event): string | undefined {
+  const transfer = event.actions?.transferToAgent;
+  if (typeof transfer === "string" && transfer) return transfer;
+  for (const part of event.content?.parts ?? []) {
+    const call = part.functionCall;
+    if (call?.name !== "run_adk_subagent") continue;
+    const name = call.args?.agentName;
+    if (typeof name === "string" && name) return name;
+  }
+  return undefined;
+}
+
+/**
+ * The agents a delegation to `name` must hear a run report from: the target
+ * itself when it is an external agent or one the tree does not hold (fails
+ * closed), else every external agent a composite target starts. A workflow
+ * agent (sequential, parallel, loop...) or a host agent starts its children
+ * with no delegation event of their own, so the walk goes through them and
+ * expects each external agent it meets once. It stops at an `LlmAgent`,
+ * whose transfers are delegation events counted on their own. A child the
+ * composite legitimately skipped (a loop that exits early, a branch not
+ * taken) sends no report either, so it also makes the cost unknown: the
+ * budget fails closed rather than miss a dead child's spend.
+ */
+function expectedReporters(agent: ExternalAgent, name: string): string[] {
+  const target = agent.findAgent(name);
+  if (!target || describeAgentKind(target) === "external") return [name];
+  const reporters: string[] = [];
+  const pending = runsChildrenWithoutDelegation(target)
+    ? [...target.subAgents]
+    : [];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    if (describeAgentKind(next) === "external") reporters.push(next.name);
+    else if (runsChildrenWithoutDelegation(next)) {
+      pending.push(...next.subAgents);
+    }
+  }
+  return reporters;
+}
+
+/**
+ * Whether `agent` runs its sub-agents without a delegation event: every
+ * agent but an `LlmAgent`, whose transfers are delegation events.
+ */
+function runsChildrenWithoutDelegation(agent: BaseAgent): boolean {
+  return describeAgentKind(agent) !== "llm";
+}
+
+function isUsableCost(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function gatewayTokens(usage: AgentInvocationResult["usage"]): AgentRunTokens {
@@ -511,10 +708,8 @@ function runReport(
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event?.author !== agent.name) continue;
-    const value = event.customMetadata?.[EXTERNAL_AGENT_RUN_METADATA_KEY];
-    if (value && typeof value === "object") {
-      return { report: value as ExternalAgentRunReport, event };
-    }
+    const report = runReportOf(event);
+    if (report !== undefined) return { report, event };
   }
   return { report: {} };
 }

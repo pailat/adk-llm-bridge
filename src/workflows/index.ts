@@ -226,6 +226,28 @@ export {
 } from "./execution/index.js";
 export type { WorkflowReplayOptions } from "./node-config.js";
 export type {
+  CommandOwnerNotifierConfig,
+  NoOwnerNotifierConfig,
+  OwnerNeedNotice,
+  OwnerNotice,
+  OwnerNoticeBase,
+  OwnerNotificationHookConfig,
+  OwnerNotificationResult,
+  OwnerNotifier,
+  OwnerNotifierConfig,
+  OwnerSettledNotice,
+  OwnerStalledNotice,
+  WebhookOwnerNotifierConfig,
+} from "./notify/owner-notifier.js";
+export {
+  createOwnerNotifier,
+  OWNER_NOTICE_UNDELIVERED,
+  OWNER_NOTIFIER_INVALID,
+  OwnerNoticeDeliveryError,
+  OwnerNotificationHook,
+  OwnerNotifierError,
+} from "./notify/owner-notifier.js";
+export type {
   WorkflowActorAuthorizationContext,
   WorkflowActorPermission,
   WorkflowActorPolicy,
