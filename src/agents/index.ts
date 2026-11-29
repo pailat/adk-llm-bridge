@@ -229,6 +229,27 @@ export type {
   SessionStoreEntry,
 } from "./session-store/types.js";
 export type {
+  FileSystemRunSpendStoreOptions,
+  RunSpendEntry,
+  RunSpendErrorCode,
+  RunSpendLedgerOptions,
+  RunSpendSessionTotal,
+  RunSpendState,
+  RunSpendStore,
+} from "./spend/run-spend-ledger.js";
+export {
+  FileSystemRunSpendStore,
+  InMemoryRunSpendStore,
+  RunSpendError,
+  RunSpendLedger,
+  runSpendEntryOf,
+  SPEND_BUDGET_EXHAUSTED,
+  SPEND_BUDGET_INVALID,
+  SPEND_COST_UNKNOWN,
+  SPEND_STATE_INVALID,
+  SPEND_STORE_UNAVAILABLE,
+} from "./spend/run-spend-ledger.js";
+export type {
   AdkToolActions,
   AdkToolBridge,
   AdkToolErrorCode,
