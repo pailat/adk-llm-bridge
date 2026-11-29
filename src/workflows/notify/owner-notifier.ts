@@ -1,4 +1,5 @@
 import { spawnSubprocess } from "../../agents/driver/spawn.js";
+import type { WorkflowErrorCode } from "../contracts.js";
 import type { WorkflowEvent } from "../events.js";
 
 /** Code of {@link OwnerNotifierError}: the notifier or hook config is invalid. */
@@ -14,6 +15,23 @@ export class OwnerNotifierError extends Error {
     this.name = "OwnerNotifierError";
   }
 }
+
+/** Code of {@link OwnerNoticeDeliveryError}: a notice was not delivered. */
+export const OWNER_NOTICE_UNDELIVERED = "OWNER_NOTICE_UNDELIVERED";
+
+/** A `command` or `webhook` notifier did not deliver a notice. */
+export class OwnerNoticeDeliveryError extends Error {
+  /** Always {@link OWNER_NOTICE_UNDELIVERED}. */
+  readonly code = OWNER_NOTICE_UNDELIVERED;
+
+  constructor(message: string) {
+    super(`${OWNER_NOTICE_UNDELIVERED}: ${message}`);
+    this.name = "OwnerNoticeDeliveryError";
+  }
+}
+
+/** The error code that ends an aborted run; it settles as `cancelled`. */
+const ABORTED: WorkflowErrorCode = "WORKFLOW_ABORTED";
 
 /** Fields of every {@link OwnerNotice}. */
 export interface OwnerNoticeBase {
@@ -81,7 +99,9 @@ export interface OwnerNotifier {
    * Sends one notice.
    *
    * @param notice - The notice.
-   * @throws when it was not delivered.
+   * @throws Any error when it was not delivered; the built-in notifiers
+   * throw {@link OwnerNoticeDeliveryError} with code
+   * `OWNER_NOTICE_UNDELIVERED`. The hook reports it as `failed`.
    */
   notify(notice: OwnerNotice): Promise<void>;
 }
@@ -220,12 +240,14 @@ function commandNotifier(config: CommandOwnerNotifierConfig): OwnerNotifier {
         const code = await Promise.race([child.exited, timedOut]);
         if (code === "timeout") {
           child.kill("SIGKILL");
-          throw new Error(
+          throw new OwnerNoticeDeliveryError(
             `the notifier command timed out after ${timeoutMs} ms`,
           );
         }
         if (code !== 0) {
-          throw new Error(`the notifier command exited with ${code}`);
+          throw new OwnerNoticeDeliveryError(
+            `the notifier command exited with ${code}`,
+          );
         }
       } finally {
         clearTimeout(timer);
@@ -269,7 +291,9 @@ function webhookNotifier(config: WebhookOwnerNotifierConfig): OwnerNotifier {
       // Free the connection; the body is never read.
       await response.body?.cancel().catch(() => {});
       if (!response.ok) {
-        throw new Error(`the webhook answered ${response.status}`);
+        throw new OwnerNoticeDeliveryError(
+          `the webhook answered ${response.status}`,
+        );
       }
     },
   };
@@ -347,10 +371,11 @@ interface ActiveExecution {
  * then) one with status `cancelled` for the code `WORKFLOW_ABORTED`, else
  * `failed`; the error message is never sent. A nested workflow forwards its
  * events under its parent's execution id, so the first workflow seen for an
- * execution is its root: the end (`workflow_completed`, `error`,
- * `workflow_waiting`) of another workflow under that id is only activity,
- * and the root's end alone settles the execution. Feed each turn's events
- * from its start, so the root is seen first. Call
+ * execution is its root, until the execution settles (a pause keeps it):
+ * the end (`workflow_completed`, `error`, `workflow_waiting`) of another
+ * workflow under that id is only activity, and the root's end alone
+ * settles the execution. Feed the execution's events from its start, so the
+ * root is seen first. Call
  * {@link OwnerNotificationHook.checkStalled} on a timer: an execution with
  * no event for `stallAfterMs` that has neither ended nor paused waiting
  * gets a `stalled` notice, at most one per `stallWindowMs`, a pause and
@@ -371,6 +396,15 @@ export class OwnerNotificationHook {
   readonly #now: () => number;
   readonly #onError: OwnerNotificationHookConfig["onError"];
   readonly #active = new Map<string, ActiveExecution>();
+  /**
+   * The root workflow of each execution not settled yet: the first one
+   * seen. Kept across a pause, so a resumed turn that a nested workflow
+   * speaks first in keeps its root.
+   */
+  readonly #roots = new Map<
+    string,
+    Pick<ActiveExecution, "workflowId" | "workflowVersion">
+  >();
   readonly #lastStallNotice = new Map<string, number>();
   /**
    * Needs asked, by execution and call ids: the workflow and step that asked
@@ -382,6 +416,8 @@ export class OwnerNotificationHook {
   >();
 
   /**
+   * Creates a hook; with no notifier or no owner it sends nothing.
+   *
    * @param config - Owner, notifier and stall timings.
    * @throws {@link OwnerNotifierError} with code `OWNER_NOTIFIER_INVALID` for
    * an invalid notifier config or stall timing.
@@ -447,8 +483,7 @@ export class OwnerNotificationHook {
         // workflow_completed. The error message can hold secrets: only its
         // code decides the status.
         this.#forget(event.executionId);
-        const status =
-          event.error?.code === "WORKFLOW_ABORTED" ? "cancelled" : "failed";
+        const status = event.error?.code === ABORTED ? "cancelled" : "failed";
         return this.#send({ ...common, kind: "settled", status });
       }
       case "workflow_waiting":
@@ -594,18 +629,23 @@ export class OwnerNotificationHook {
 
   /** An event of a workflow other than the execution's root (the first one seen). */
   #isNested(event: WorkflowEvent): boolean {
-    const active = this.#active.get(event.executionId);
-    return active !== undefined && active.workflowId !== event.workflowId;
+    const root = this.#roots.get(event.executionId);
+    return root !== undefined && root.workflowId !== event.workflowId;
   }
 
   #touch(event: WorkflowEvent, at: number): void {
     const active = this.#active.get(event.executionId);
+    let root = this.#roots.get(event.executionId);
+    if (root === undefined) {
+      root = {
+        workflowId: event.workflowId,
+        workflowVersion: event.workflowVersion,
+      };
+      remember(this.#roots, event.executionId, root);
+    }
     this.#active.delete(event.executionId);
     this.#active.set(event.executionId, {
-      // The root workflow: nested workflows forward their events under the
-      // same execution id.
-      workflowId: active?.workflowId ?? event.workflowId,
-      workflowVersion: active?.workflowVersion ?? event.workflowVersion,
+      ...root,
       lastEventAt: Math.max(at, active?.lastEventAt ?? at),
     });
     while (this.#active.size > MAX_TRACKED) {
@@ -617,6 +657,7 @@ export class OwnerNotificationHook {
 
   #forget(executionId: string): void {
     this.#active.delete(executionId);
+    this.#roots.delete(executionId);
     this.#lastStallNotice.delete(executionId);
   }
 }

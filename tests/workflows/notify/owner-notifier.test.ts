@@ -121,6 +121,34 @@ describe("OwnerNotificationHook", () => {
     ]);
   });
 
+  test("a nested workflow's end after a resume does not settle the run", async () => {
+    const notifier = recorder();
+    const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });
+    const nested = { workflowId: "acme-nested" };
+    await hook.observe(started(1));
+    await hook.observe({
+      ...base,
+      type: "workflow_waiting",
+      timestamp: 2,
+      stepIds: ["review"],
+      summary: {
+        ...base,
+        status: "waiting",
+        steps: 1,
+        replayedSteps: 0,
+        startedAt: 1,
+        completedAt: 2,
+      },
+    });
+    // The resumed turn's first event comes from the nested workflow.
+    await hook.observe({ ...started(3), ...nested });
+    const nestedEnd = await hook.observe({ ...completed(4), ...nested });
+    expect(nestedEnd).toBeUndefined();
+    expect(notifier.notices).toHaveLength(0);
+    expect((await hook.observe(completed(5)))?.status).toBe("sent");
+    expect(notifier.notices.map((n) => n.workflowId)).toEqual(["acme-flow"]);
+  });
+
   test("the same question forwarded by a parent step is one need notice", async () => {
     const notifier = recorder();
     const hook = new OwnerNotificationHook({ notifier, owner: "acme-owner" });

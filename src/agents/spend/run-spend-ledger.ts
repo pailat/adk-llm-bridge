@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { fsyncDirectory } from "../../workflows/internal/directory-sync.js";
 import { CLAUDE_MAX_BUDGET_INVALID } from "../driver/claude-run-caps.js";
 import type { AgentRunOutcome } from "../run-once.js";
 
@@ -61,6 +62,13 @@ export interface RunSpendState {
   unknownCostRuns: number;
   /** Per runtime session, the last `"session"`-scoped total recorded. */
   sessions: readonly RunSpendSessionTotal[];
+  /**
+   * Agent runs started with {@link RunSpendLedger.begin} and not recorded
+   * yet. A ledger that opens a state with any counts them as runs of
+   * unknown cost: their process died, or their record failed to save.
+   * Absent means `0`.
+   */
+  openRuns?: number;
 }
 
 /**
@@ -159,7 +167,11 @@ export function runSpendEntryOf(
   return entry;
 }
 
-/** A budget refusal with nothing reported: the run never called `query()`. */
+/**
+ * A budget refusal with nothing reported: the run never called `query()`.
+ * `costUnknown` is then the run's own missing report; any other unknown
+ * cost (a delegated one) is a `delegated` entry, which this rules out.
+ */
 function refusedBeforeStart(
   outcome: Pick<AgentRunOutcome, "usage"> &
     Partial<Pick<AgentRunOutcome, "cause">>,
@@ -210,7 +222,12 @@ export interface RunSpendLedgerOptions {
  *
  * The budget fails closed: {@link RunSpendLedger.remainingUsd} throws when
  * the budget is spent, when any agent run reported no usable cost, and when
- * the store failed. Pass {@link RunSpendLedger.maxBudgetUsd} as a
+ * the store failed. Start each agent run with {@link RunSpendLedger.begin},
+ * which saves the run as open before it spends: when its record then fails
+ * to save, or the host dies during the run, the ledger opened after the
+ * restart counts it as a run of unknown cost and the budget stays closed,
+ * so a lost record never reopens it. A run recorded without `begin` has no
+ * such guard. Pass {@link RunSpendLedger.maxBudgetUsd} as a
  * `ClaudeAgentSdkDriver` `maxBudgetUsd` so each Claude run gets what is left
  * and a run that should not start does not. Nothing is reserved: Claude runs
  * that start in parallel each get the whole remaining budget, so together
@@ -225,6 +242,7 @@ export class RunSpendLedger {
   readonly #limitUsd: number;
   #spentUsd: number;
   #unknownCostRuns: number;
+  #openRuns = 0;
   readonly #sessions: Map<string, number>;
   #storeError: unknown;
   #saving: Promise<void> = Promise.resolve();
@@ -237,7 +255,9 @@ export class RunSpendLedger {
     this.#store = options.store;
     this.#limitUsd = options.limitUsd;
     this.#spentUsd = state?.spentUsd ?? 0;
-    this.#unknownCostRuns = state?.unknownCostRuns ?? 0;
+    // Runs an earlier ledger began and never recorded: their cost is lost.
+    this.#unknownCostRuns =
+      (state?.unknownCostRuns ?? 0) + (state?.openRuns ?? 0);
     this.#sessions = new Map(
       (state?.sessions ?? []).map((entry) => [entry.sessionId, entry.totalUsd]),
     );
@@ -297,7 +317,30 @@ export class RunSpendLedger {
         sessionId,
         totalUsd,
       })),
+      ...(this.#openRuns > 0 ? { openRuns: this.#openRuns } : {}),
     };
+  }
+
+  /**
+   * Opens one agent run: checks the budget and saves the run as open, so a
+   * record that never gets saved still closes the budget after a restart.
+   *
+   * @remarks
+   * Call it before each agent run and pass the run's
+   * {@link runSpendEntryOf} to {@link RunSpendLedger.record} after it,
+   * whatever its outcome; each record closes one open run.
+   *
+   * @returns The budget left, above 0.
+   * @throws {@link RunSpendError} with a code of
+   * {@link RunSpendLedger.remainingUsd} when the run must not start, and
+   * `SPEND_STORE_UNAVAILABLE` when the open run cannot be saved; the budget
+   * then stays closed for this ledger.
+   */
+  async begin(): Promise<number> {
+    const remaining = this.remainingUsd();
+    this.#openRuns += 1;
+    await this.#save();
+    return remaining;
   }
 
   /**
@@ -351,15 +394,23 @@ export class RunSpendLedger {
    *
    * @remarks
    * The cost counts at once, before the save ends, so a budget read during
-   * the save already sees it. Saves run one after another.
+   * the save already sees it. Saves run one after another. Closes one run
+   * opened with {@link RunSpendLedger.begin}, if any is open.
    *
    * @param entry - What the agent run cost; see {@link runSpendEntryOf}.
    * @returns The saved state.
    * @throws {@link RunSpendError} with code `SPEND_STORE_UNAVAILABLE` when the
-   * save fails; the budget then stays closed for this ledger.
+   * save fails; the budget then stays closed for this ledger, and for the
+   * next one too when the run was opened with `begin`.
    */
   async record(entry: RunSpendEntry): Promise<RunSpendState> {
     this.#apply(entry);
+    if (this.#openRuns > 0) this.#openRuns -= 1;
+    return this.#save();
+  }
+
+  /** Saves the current state after the saves before it. */
+  async #save(): Promise<RunSpendState> {
     const state = this.state;
     const save = this.#saving.then(() => this.#store.save(this.#runId, state));
     this.#saving = save.catch(() => {});
@@ -444,8 +495,9 @@ export interface FileSystemRunSpendStoreOptions {
  *
  * @remarks
  * The file name is a hash of the run id, so any run id is a safe name. Each
- * save writes a temporary file and renames it over the old one, so a crash
- * leaves the old or the new state, never half of one.
+ * save writes a temporary file, flushes it, renames it over the old one and
+ * flushes the directory, so a crash leaves the old or the new state, never
+ * half of one, and a save that returned is on disk.
  */
 export class FileSystemRunSpendStore implements RunSpendStore {
   readonly #directory: string;
@@ -506,6 +558,8 @@ export class FileSystemRunSpendStore implements RunSpendStore {
       await rm(temporary, { force: true });
       throw error;
     }
+    // The rename on disk too, so a save that returned survives a power cut.
+    await fsyncDirectory(this.#directory);
   }
 
   #file(runId: string): string {
@@ -527,11 +581,9 @@ function parseRunSpendState(value: unknown, runId: string): RunSpendState {
   if (record.version !== 1) return fail("unknown version");
   if (record.runId !== runId) return fail("it belongs to another run");
   if (!isNonNegativeFinite(record.spentUsd)) return fail("spentUsd");
-  if (
-    !Number.isSafeInteger(record.unknownCostRuns) ||
-    (record.unknownCostRuns as number) < 0
-  ) {
-    return fail("unknownCostRuns");
+  if (!isCount(record.unknownCostRuns)) return fail("unknownCostRuns");
+  if (record.openRuns !== undefined && !isCount(record.openRuns)) {
+    return fail("openRuns");
   }
   if (!Array.isArray(record.sessions)) return fail("sessions");
   const seen = new Set<string>();
@@ -555,9 +607,16 @@ function parseRunSpendState(value: unknown, runId: string): RunSpendState {
     version: 1,
     runId,
     spentUsd: record.spentUsd,
-    unknownCostRuns: record.unknownCostRuns as number,
+    unknownCostRuns: record.unknownCostRuns,
     sessions,
+    ...(record.openRuns !== undefined && record.openRuns > 0
+      ? { openRuns: record.openRuns }
+      : {}),
   };
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
 function isNonNegativeFinite(value: unknown): value is number {

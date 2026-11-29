@@ -15,9 +15,16 @@
   timed out, or only reported an error; a delegation to a sequential,
   parallel or loop agent expects a report from every external agent it
   starts, so one it skipped also closes the budget), and the ledger adds
-  each delegated cost in its own scope or closes the budget. A run that
+  each delegated cost in its own scope or closes the budget; a delegated
+  run without a usable cost is listed in `usage.delegated` without
+  `costUsd`. A run that
   `ClaudeAgentSdkDriver` refused with `CLAUDE_MAX_BUDGET_INVALID` before it
-  started counts as 0, so raising the limit reopens the budget. Nothing is
+  started counts as 0, the agent's own or a delegated sub-agent's, so
+  raising the limit reopens the budget. Start each agent run with
+  `await ledger.begin()`, which saves the run as open: when its record fails
+  to save, or the host dies during the run, the ledger opened after the
+  restart counts it as a run of unknown cost, so a lost record never
+  reopens the budget. Nothing is
   reserved: Claude runs started in parallel each get the whole remaining
   budget. The budget fails closed:
   `RunSpendLedger.open` refuses a budget that is missing, `0`, negative or
@@ -29,7 +36,8 @@
   `ledger.maxBudgetUsd()` as the `ClaudeAgentSdkDriver` `maxBudgetUsd`, so
   each Claude run gets what is left and one that must not start ends with
   `CLAUDE_MAX_BUDGET_INVALID`. `FileSystemRunSpendStore` keeps one JSON file
-  per run (written to a temporary file, synced, then renamed);
+  per run (written to a temporary file, synced, renamed, then the directory
+  synced);
   `InMemoryRunSpendStore` keeps it in memory.
 - **`OwnerNotificationHook`** (`adk-llm-bridge/workflows`) tells a run's
   owner when a step waits for them (`need`, from `step_waiting`, once per
@@ -39,7 +47,7 @@
   from `workflow_completed`; `cancelled` from an `error` event with code
   `WORKFLOW_ABORTED`, else `failed`, never with the error message; a nested
   workflow's end, which shares its parent's execution id, does not settle
-  the parent) and when it stalled (`stalled`, from `checkStalled()`: no
+  the parent, also after a pause and resume) and when it stalled (`stalled`, from `checkStalled()`: no
   event for `stallAfterMs`, at most one notice per `stallWindowMs` even
   across a pause and resume or overlapping checks, never for a run paused
   on `workflow_waiting` or one that ended or woke during the check). It is
@@ -49,5 +57,7 @@
   environment of `PATH` only unless `env` is given, killed after
   `timeoutMs`) or `webhook` (a JSON `POST` to an `https:` URL, or `http:` on
   loopback, with no credentials in the URL and no redirects followed). A
-  notice holds ids, statuses and times only. A failed notice is returned
+  notice holds ids, statuses and times only. The built-in notifiers throw
+  `OwnerNoticeDeliveryError` (`OWNER_NOTICE_UNDELIVERED`) for a notice not
+  delivered. A failed notice is returned
   as `failed` and passed to `onError`, never thrown.

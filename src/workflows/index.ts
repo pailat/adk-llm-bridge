@@ -241,7 +241,9 @@ export type {
 } from "./notify/owner-notifier.js";
 export {
   createOwnerNotifier,
+  OWNER_NOTICE_UNDELIVERED,
   OWNER_NOTIFIER_INVALID,
+  OwnerNoticeDeliveryError,
   OwnerNotificationHook,
   OwnerNotifierError,
 } from "./notify/owner-notifier.js";

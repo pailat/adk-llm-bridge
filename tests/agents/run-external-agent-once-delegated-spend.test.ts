@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { type BaseAgent, SequentialAgent } from "@google/adk";
+import { CLAUDE_MAX_BUDGET_INVALID } from "../../src/agents/driver/claude-run-caps.js";
 import {
   ExternalAgent,
   type ExternalAgentEvent,
@@ -78,6 +79,13 @@ const leadRun: Completed = {
 const leadSession: Completed = {
   ...leadRun,
   usage: { ...leadRun.usage, scope: "session" },
+};
+/** What `ClaudeAgentSdkDriver` yields when its budget refuses a run. */
+const budgetRefusal: ExternalAgentEvent = {
+  type: "error",
+  message: "ClaudeAgentSdkDriver: budget. The run did not start.",
+  code: CLAUDE_MAX_BUDGET_INVALID,
+  recoverable: false,
 };
 const paidChild: Completed = {
   type: "completed",
@@ -216,7 +224,11 @@ describe("delegated spend", () => {
       { prompt: "lead" },
     );
     expect(calls).toBe(2);
-    expect(outcome.usage.delegated).toHaveLength(1);
+    // The dead run is listed without a cost.
+    expect(outcome.usage.delegated?.map((entry) => entry.costUsd)).toEqual([
+      0.1,
+      undefined,
+    ]);
     expect(outcome.usage.costUnknown).toBe(true);
   });
 
@@ -227,6 +239,49 @@ describe("delegated spend", () => {
     );
     expect(outcome.usage.delegated).toHaveLength(2);
     expect(outcome.usage.costUnknown).toBeUndefined();
+  });
+
+  test("a child that ends silently is listed without a cost", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          yield* [];
+        }),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.delegated).toEqual([{ agentName: "acme_writer" }]);
+  });
+
+  test("a child its budget refused before it started costs zero", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          yield budgetRefusal;
+        }),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.delegated).toEqual([
+      { agentName: "acme_writer", costUsd: 0, scope: "run" },
+    ]);
+    expect(outcome.usage.costUnknown).toBeUndefined();
+  });
+
+  test("a refused child that already did work is not free", async () => {
+    const outcome = await runExternalAgentOnce(
+      parent(
+        leadRun,
+        dyingChild(async function* () {
+          yield { type: "output", content: "half written" };
+          yield budgetRefusal;
+        }),
+      ),
+      { prompt: "lead" },
+    );
+    expect(outcome.usage.costUnknown).toBe(true);
   });
 
   test("a run with no delegation has neither field", async () => {
@@ -284,6 +339,7 @@ describe("delegated spend through a composite target", () => {
         scope: "run",
         sessionId: "sdk-acme-child",
       },
+      { agentName: "acme_writer" },
     ]);
     expect(outcome.usage.costUnknown).toBe(true);
   });

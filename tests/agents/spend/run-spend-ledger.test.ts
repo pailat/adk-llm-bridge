@@ -461,6 +461,93 @@ describe("RunSpendLedger delegated spend", () => {
   });
 });
 
+describe("RunSpendLedger open runs", () => {
+  /** A store whose saves fail once `failing` is set. */
+  function flakyStore(): RunSpendStore & { failing: boolean } {
+    const inner = new InMemoryRunSpendStore();
+    return {
+      failing: false,
+      load: (runId) => inner.load(runId),
+      async save(runId, state) {
+        if (this.failing) throw new Error("acme disk full");
+        await inner.save(runId, state);
+      },
+    };
+  }
+  const options = (store: RunSpendStore) => ({
+    runId: "acme-run-open",
+    store,
+    limitUsd: 5,
+  });
+
+  test("begin saves the open run and returns the budget left", async () => {
+    const store = new InMemoryRunSpendStore();
+    const ledger = await RunSpendLedger.open(options(store));
+    expect(await ledger.begin()).toBeCloseTo(5);
+    expect((await store.load("acme-run-open"))?.openRuns).toBe(1);
+    await ledger.record({ costUsd: 1, scope: "run" });
+    expect((await store.load("acme-run-open"))?.openRuns).toBeUndefined();
+    const reopened = await RunSpendLedger.open(options(store));
+    expect(reopened.remainingUsd()).toBeCloseTo(4);
+  });
+
+  test("a cost whose save failed is not lost after a restart", async () => {
+    const store = flakyStore();
+    const ledger = await RunSpendLedger.open(options(store));
+    await ledger.begin();
+    store.failing = true;
+    expect(
+      await codeOf(() => ledger.record({ costUsd: 4, scope: "run" })),
+    ).toBe("SPEND_STORE_UNAVAILABLE");
+    store.failing = false;
+    const restarted = await RunSpendLedger.open(options(store));
+    expect(await codeOf(() => restarted.remainingUsd())).toBe(
+      "SPEND_COST_UNKNOWN",
+    );
+    // The unrecorded run stays unknown once saved again.
+    await restarted.record({ costUsd: 0, scope: "run" });
+    const again = await RunSpendLedger.open(options(store));
+    expect(await codeOf(() => again.remainingUsd())).toBe("SPEND_COST_UNKNOWN");
+  });
+
+  test("a run the host died in closes the budget after a restart", async () => {
+    const store = new InMemoryRunSpendStore();
+    await (await RunSpendLedger.open(options(store))).begin();
+    const restarted = await RunSpendLedger.open(options(store));
+    expect(await codeOf(() => restarted.remainingUsd())).toBe(
+      "SPEND_COST_UNKNOWN",
+    );
+  });
+
+  test("begin refuses a closed budget and a failed save", async () => {
+    const store = flakyStore();
+    const ledger = await RunSpendLedger.open(options(store));
+    await ledger.record({ costUsd: 5, scope: "run" });
+    expect(await codeOf(() => ledger.begin())).toBe("SPEND_BUDGET_EXHAUSTED");
+    const other = await RunSpendLedger.open({ ...options(store), limitUsd: 9 });
+    store.failing = true;
+    expect(await codeOf(() => other.begin())).toBe("SPEND_STORE_UNAVAILABLE");
+    expect(await codeOf(() => other.remainingUsd())).toBe(
+      "SPEND_STORE_UNAVAILABLE",
+    );
+  });
+
+  test("a stored open-run count must be a non-negative integer", async () => {
+    const store = new InMemoryRunSpendStore();
+    await store.save("acme-run-open", {
+      version: 1,
+      runId: "acme-run-open",
+      spentUsd: 0,
+      unknownCostRuns: 0,
+      sessions: [],
+      openRuns: -1,
+    });
+    expect(await codeOf(() => RunSpendLedger.open(options(store)))).toBe(
+      "SPEND_STATE_INVALID",
+    );
+  });
+});
+
 describe("RunSpendLedger refused runs", () => {
   const refused = {
     usage: { tokens: emptyTokens(), costUnknown: true as const },
