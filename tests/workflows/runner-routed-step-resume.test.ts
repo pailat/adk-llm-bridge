@@ -477,49 +477,55 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     expect(ask.calls).toBe(2);
   });
 
-  test("an answer on a step agent's own Runner, in a session its workflow ran in, runs only that agent", async () => {
-    const ask = new AskAgent();
-    const workflow = new WorkflowAgent({
-      name: "flow",
-      subAgents: [ask],
-      definition: askDefinition,
-    });
-    const sessions = new InMemorySessionService();
-    const runnerOf = (agent: BaseAgent) =>
-      new Runner({
-        appName: "acme",
-        agent,
-        sessionService: sessions,
-        resumabilityConfig: { isResumable: true },
+  test.each([
+    ["a new call id", "ask-2"],
+    ["the call id the workflow waited on", "ask-1"],
+  ])(
+    "an answer on a step agent's own Runner, in a session its workflow ran in, runs only that agent (%s)",
+    async (_, callId) => {
+      const ask = new AskAgent();
+      const workflow = new WorkflowAgent({
+        name: "flow",
+        subAgents: [ask],
+        definition: askDefinition,
       });
-    const session = await sessions.createSession({
-      appName: "acme",
-      userId: "user",
-    });
-    const turn = async (runner: Runner, message: Content) => {
-      const events: Event[] = [];
-      for await (const event of runner.runAsync({
+      const sessions = new InMemorySessionService();
+      const runnerOf = (agent: BaseAgent) =>
+        new Runner({
+          appName: "acme",
+          agent,
+          sessionService: sessions,
+          resumabilityConfig: { isResumable: true },
+        });
+      const session = await sessions.createSession({
+        appName: "acme",
         userId: "user",
-        sessionId: session.id,
-        newMessage: message,
-      })) {
-        events.push(event);
-      }
-      return events;
-    };
+      });
+      const turn = async (runner: Runner, message: Content) => {
+        const events: Event[] = [];
+        for await (const event of runner.runAsync({
+          userId: "user",
+          sessionId: session.id,
+          newMessage: message,
+        })) {
+          events.push(event);
+        }
+        return events;
+      };
 
-    await turn(runnerOf(workflow), START);
-    ask.callId = "ask-2";
-    const direct = runnerOf(ask);
-    await turn(direct, START);
-    const answered = await turn(direct, answerTo("ask-2"));
+      await turn(runnerOf(workflow), START);
+      ask.callId = callId;
+      const direct = runnerOf(ask);
+      await turn(direct, START);
+      const answered = await turn(direct, answerTo(callId));
 
-    expect(typesOf(answered, "flow")).toEqual([]);
-    expect(answered.at(-1)?.content?.parts?.[0]?.text).toBe(
-      'got {"name":"Acme"}',
-    );
-    expect(ask.calls).toBe(3);
-  });
+      expect(typesOf(answered, "flow")).toEqual([]);
+      expect(answered.at(-1)?.content?.parts?.[0]?.text).toBe(
+        'got {"name":"Acme"}',
+      );
+      expect(ask.calls).toBe(3);
+    },
+  );
 
   test.each([
     ["resumable", true],

@@ -19,6 +19,6 @@
   (also through a custom `gateway` that runs it on the Runner's session), a
   text turn on a `Runner` rooted at it, an `AgentTool` that wraps it, or an
   answer to a call it made on its own `Runner`, even in a session a workflow
-  ran in. Live runs
+  ran in and with a call id that workflow waited on. Live runs
   (`runLive`) are not covered: their answers arrive through the live request
   queue.

@@ -122,8 +122,8 @@ function routedOwner(
           event.author === candidate.name &&
           isWorkflowEvent(waiting) &&
           waiting.type === "step_waiting" &&
-          waiting.functionCallIds.some((id) =>
-            calls.get(id)?.has(event.invocationId),
+          waiting.functionCallIds.some(
+            (id) => calls.get(id) === event.invocationId,
           )
         );
       })
@@ -135,32 +135,32 @@ function routedOwner(
 }
 
 /**
- * Calls `agent` made that the turn answers, by id, each with the invocations
- * that made it.
+ * Calls `agent` made that the turn answers, by id, each with the latest
+ * invocation that made it.
  *
  * An earlier response to the same call does not drop it: a long-running
  * tool's pending response shares the call's id, and a repeated answer must
- * still reach the workflow, which rejects it once its run has moved on.
+ * still reach the workflow, which rejects it once its run has moved on. Only
+ * the latest call with an id counts, so an id the agent reuses on its own
+ * Runner after a workflow waited on it answers the agent's own call.
  */
 function callsAnswered(
   agent: BaseAgent,
   context: InvocationContext,
-): Map<string, Set<string>> {
+): Map<string, string> {
   const answered = new Set<string>();
   for (const part of context.userContent?.parts ?? []) {
     const id = part.functionResponse?.id;
     if (id) answered.add(id);
   }
-  const calls = new Map<string, Set<string>>();
+  const calls = new Map<string, string>();
   if (answered.size === 0) return calls;
   for (const event of context.session.events) {
     if (event.author !== agent.name) continue;
     for (const part of event.content?.parts ?? []) {
       const callId = part.functionCall?.id;
       if (!callId || !answered.has(callId)) continue;
-      const invocations = calls.get(callId) ?? new Set<string>();
-      invocations.add(event.invocationId);
-      calls.set(callId, invocations);
+      calls.set(callId, event.invocationId);
     }
   }
   return calls;
