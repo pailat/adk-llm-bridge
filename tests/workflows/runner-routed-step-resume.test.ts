@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AgentTool,
   BaseAgent,
   type BaseAgentConfig,
   createEvent,
@@ -9,6 +10,7 @@ import {
   REQUEST_INPUT_FUNCTION_CALL_NAME,
   Runner,
   SequentialAgent,
+  type ToolContext,
 } from "@google/adk";
 import type { Content } from "@google/genai";
 import {
@@ -71,6 +73,55 @@ class AskAgent extends BaseAgent {
   }
 
   protected async *runLiveImpl() {}
+}
+
+/** Replies with the text it was given. */
+class EchoAgent extends BaseAgent {
+  calls = 0;
+
+  constructor() {
+    super({ name: "echo" });
+  }
+
+  protected async *runAsyncImpl(context: InvocationContext) {
+    this.calls += 1;
+    yield createEvent({
+      invocationId: context.invocationId,
+      author: this.name,
+      content: {
+        role: "model",
+        parts: [{ text: `echo ${context.userContent?.parts?.[0]?.text}` }],
+      },
+    });
+  }
+
+  protected async *runLiveImpl() {}
+}
+
+/** Runs `messages` as turns of `agent` on one session of a resumable Runner. */
+async function turnsOf(agent: BaseAgent, messages: readonly Content[]) {
+  const sessions = new InMemorySessionService();
+  const runner = new Runner({
+    appName: "acme",
+    agent,
+    sessionService: sessions,
+    resumabilityConfig: { isResumable: true },
+  });
+  const session = await sessions.createSession({
+    appName: "acme",
+    userId: "user",
+  });
+  const events: Event[] = [];
+  for (const message of messages) {
+    for await (const event of runner.runAsync({
+      userId: "user",
+      sessionId: session.id,
+      newMessage: message,
+    })) {
+      events.push(event);
+    }
+  }
+  return events;
 }
 
 const workflowEventOf = (event: Event) =>
@@ -269,6 +320,73 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     expect(typesOf(first, "outer").at(-1)).toBe("workflow_waiting");
     expect(typesOf(second, "outer")).toContain("workflow_completed");
     expect(ask.calls).toBe(2);
+  });
+
+  test("a text turn on a step agent's own Runner runs only that agent", async () => {
+    const ask = new AskAgent();
+    new WorkflowAgent({
+      name: "flow",
+      subAgents: [ask],
+      definition: askDefinition,
+    });
+
+    const events = await turnsOf(ask, [START]);
+
+    expect(ask.calls).toBe(1);
+    expect(typesOf(events, "flow")).toEqual([]);
+    expect(events.at(-1)?.author).toBe("ask");
+  });
+
+  test("a step agent answering its own call on its own Runner runs only that agent", async () => {
+    const ask = new AskAgent();
+    new WorkflowAgent({
+      name: "flow",
+      subAgents: [ask],
+      definition: askDefinition,
+    });
+
+    const events = await turnsOf(ask, [START, ANSWER]);
+
+    expect(ask.calls).toBe(2);
+    expect(typesOf(events, "flow")).toEqual([]);
+    expect(events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      'got {"name":"Acme"}',
+    );
+  });
+
+  test("an AgentTool on a step agent runs only that agent", async () => {
+    const echo = new EchoAgent();
+    new WorkflowAgent({
+      name: "flow",
+      subAgents: [echo],
+      definition: askDefinition,
+    });
+    const tool = new AgentTool({ agent: echo });
+    const sessions = new InMemorySessionService();
+    const state = new Map<string, unknown>();
+    const toolContext = {
+      invocationContext: {
+        sessionService: sessions,
+        userId: "user",
+        session: { id: "acme-parent" },
+      },
+      state: {
+        toRecord: () => Object.fromEntries(state),
+        update: (delta: Record<string, unknown>) => {
+          for (const [key, value] of Object.entries(delta)) {
+            state.set(key, value);
+          }
+        },
+      },
+    } as unknown as ToolContext;
+
+    const result = await tool.runAsync({
+      args: { request: "hello" },
+      toolContext,
+    });
+
+    expect(result).toBe("echo hello");
+    expect(echo.calls).toBe(1);
   });
 
   test("a step agent run by its workflow is not routed again", async () => {

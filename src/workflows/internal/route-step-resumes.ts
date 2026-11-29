@@ -24,6 +24,11 @@ type RunMethod = (
  * come from that routing. Such a call runs the outermost workflow above the
  * agent, across any non-workflow agents between them.
  *
+ * Only a turn that answers a call the agent made in this session, on a session
+ * that holds the workflow's own events, is rerouted. Any other run of the
+ * agent, such as a text turn on a Runner or an `AgentTool` rooted at it, or an
+ * answer in a session the workflow never ran in, runs the agent itself.
+ *
  * @internal
  */
 export function routeStepResumesToWorkflow(workflow: BaseAgent): void {
@@ -62,5 +67,30 @@ function routedOwner(
   for (let parent = agent.parentAgent; parent; parent = parent.parentAgent) {
     if (isWorkflowAgent(parent)) owner = parent;
   }
-  return owner;
+  if (!owner || !answersCallOf(agent, context)) return undefined;
+  const events = context.session.events;
+  return events.some((event) => event.author === owner.name)
+    ? owner
+    : undefined;
+}
+
+/**
+ * Whether the turn answers a call `agent` made in this session: the only turn
+ * the Runner routes to an agent below its root.
+ */
+function answersCallOf(agent: BaseAgent, context: InvocationContext): boolean {
+  const answered = new Set<string>();
+  for (const part of context.userContent?.parts ?? []) {
+    const id = part.functionResponse?.id;
+    if (id) answered.add(id);
+  }
+  if (answered.size === 0) return false;
+  return context.session.events.some(
+    (event) =>
+      event.author === agent.name &&
+      event.content?.parts?.some((part) => {
+        const id = part.functionCall?.id;
+        return id !== undefined && answered.has(id);
+      }),
+  );
 }
