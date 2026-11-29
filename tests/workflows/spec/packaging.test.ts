@@ -39,6 +39,7 @@ const reusedModules = new Set(
     "workflows/orchestration/json",
     "workflows/internal/portable-path",
     "workflows/internal/path-readings",
+    "workflows/internal/path-fold",
     "workflows/internal/identifiers",
     "workflows/internal/canonical-hash",
     "workflows/internal/immutable-json",

@@ -54,6 +54,8 @@ if (!parsed.ok) {
 | `parseAgentResult(id, value)` | `{ ok: true, value }` or `{ ok: false, issues }`; throws `TypeError` for an unknown id |
 | `checkChangedPaths(result \| paths, allowedPaths)` | Refusals for the changed paths no allowed path covers; takes a result with `changedPaths` or a plain list of paths |
 | `CHANGED_PATH_REFUSAL_CODES` | `CHANGED_PATH_INVALID`, `CHANGED_PATH_OUTSIDE_ALLOWED_PATHS` |
+| `checkStepWrites({ owns, claimed, actual, ... })` | After a step: the files it changed against the paths it owns and the files its result claims; `{ ok, refusals }` |
+| `STEP_WRITE_REFUSAL_CODES` | The seven codes of `checkStepWrites`, frozen |
 
 The JSON Schemas are written out by hand and use only `type`, `enum`,
 `properties`, `required`, `additionalProperties`, `items` and `minimum`.
@@ -106,9 +108,97 @@ refusal's `index` is then the path's index in that list.
   `CHANGED_PATH_OUTSIDE_ALLOWED_PATHS`.
 - The host's denied path patterns (`RunRules.deniedPathPatterns`) and Windows
   8.3 short names such as `GIT~1` are not checked. A host that holds changed
-  paths to them checks them itself.
+  paths to them uses [`checkStepWrites`](#owned-write-scopes) instead.
 
 Each refusal has the `code`, the `index` in `changedPaths`, the `path` as
 written and a `message`, which quotes the path as a JSON string. The host decides what a refusal does to the run. An
 allowed path that is not canonical throws `TypeError`, because it is the
 host's mistake, not the agent's.
+
+## Owned write scopes
+
+A lane's `allowedPaths` are the paths its step owns: `validateRunSpec`
+already refuses two lanes of one run whose paths overlap
+(`RUN_SPEC_PATH_OVERLAP`). After the step, the host compares what really
+changed with what the step owns and with what its result claims:
+
+```ts
+import { checkStepWrites } from "adk-llm-bridge/agents/results";
+import { createStepWriteRealPath } from "adk-llm-bridge/workflows/node";
+
+const check = checkStepWrites({
+  owns: lane.allowedPaths,
+  claimed: parsed.value.changedPaths,
+  // What the host saw change since `base`, the commit recorded before the step.
+  actual: changedFiles,
+  deniedPathPatterns: rules.deniedPathPatterns,
+  realPath: createStepWriteRealPath(projectRoot),
+});
+if (!check.ok) {
+  // Fail the step: a refusal with severity "high".
+}
+// Refusals with severity "medium" are review findings.
+```
+
+The check is only as good as `actual`. With git, record the commit before
+the step (`base`) and pass the union of these NUL-separated lists:
+
+- `git diff --name-only --no-renames -z <base>`: the working tree against
+  `base`;
+- `git diff --cached --name-only --no-renames -z <base>`: the index against
+  `base`;
+- `git log --name-only --no-renames -m -z --format= <base>..HEAD`: every
+  file touched by a commit since `base`, so a change that was committed or
+  staged and then restored in the working tree is still listed;
+- for files git does not track, a snapshot of
+  `git ls-files --others -z` (untracked and ignored files) with a content
+  hash per path, taken before and after the step: add the paths that
+  appeared, vanished or changed. Listing these files only after the step
+  would report every pre-existing `node_modules` or local `.env` and fail
+  every step. In a fresh worktree with no untracked or ignored files before
+  the step, the list after the step is enough.
+
+`--no-renames` lists both sides of a rename, so a file moved from
+`src/auth/` into an owned path still reports its removal outside the scope.
+A plain `git diff --name-only` fails open: it compares only the working tree
+with the index. The recipe still does not see writes under `.git/`, files
+flagged assume-unchanged or skip-worktree, or other refs; a host that needs
+those must compare them itself.
+
+`realPath` refuses a path with a `..` segment, and follows each `..` inside
+a symlink's target after the links before it, as the kernel does, so a
+dangling link to `hop/../x` where `hop` points outside the project lands
+outside it, not next to `hop`.
+
+Each path, changed or claimed, is checked as `checkChangedPaths` checks it,
+and also:
+
+- a segment that matches a denied pattern, or is shaped like an 8.3 short
+  name, is refused with `STEP_WRITE_DENIED`. Names are folded as the run
+  spec folds a lane's allowed paths: NFKC, hidden characters dropped, case,
+  trailing dots and spaces, and everything from a `:`. So `.GIT`, fullwidth
+  `．git`, `.git.` and `.env::$DATA` are denied like `.git` and `.env`, even
+  inside an owned path (a name with a zero-width character is already
+  `STEP_WRITE_INVALID`);
+- a `:` anywhere is refused with `STEP_WRITE_INVALID` (on Windows it names an
+  alternate data stream), as the run spec refuses it in an allowed path with
+  `RUN_SPEC_PATH_INVALID`;
+- with `realPath`, the path is resolved through its symlinks, and refused
+  with `STEP_WRITE_REAL_PATH_ESCAPE` when it lands outside the project or
+  outside the owned paths, or cannot be resolved (a loop, or a resolver that
+  throws), and with `STEP_WRITE_DENIED` when its real path has a denied
+  name.
+
+| Code | Severity | When |
+|------|----------|------|
+| `STEP_WRITE_EMPTY_DIFF` | high | Nothing changed, and `allowEmptyDiff` is not set |
+| `STEP_WRITE_INVALID` | high | Not a portable relative path, or has a `:` |
+| `STEP_WRITE_DENIED` | high | A denied or short-name segment, in the path or its real path |
+| `STEP_WRITE_OUTSIDE_SCOPE` | high | No owned path covers it (changed or claimed) |
+| `STEP_WRITE_REAL_PATH_ESCAPE` | high | Its real path is outside the project or the owned paths |
+| `STEP_WRITE_UNCLAIMED` | medium | Changed, but the result does not list it |
+| `STEP_WRITE_CLAIMED_UNCHANGED` | medium | Listed in the result, but did not change |
+
+`ok` is `false` when any refusal is `high`. Owned paths are compared exactly
+and case-sensitively, as allowed paths are; an owned path that is not
+canonical throws `TypeError`.
