@@ -81,6 +81,7 @@ const ADVERSARIAL: readonly string[] = [
   "src/api/ENV~1.TXT",
   "src/api/.env::$DATA",
   "src/api/.git:stream/HEAD",
+  "src/api/a:b",
   "src/api/../../x",
   "src/api/.. /x",
   "src/api/%2e%2e/x",

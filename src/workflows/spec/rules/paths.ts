@@ -3,6 +3,8 @@ import {
   type DeniedPathReason,
   deniedPathReason,
   foldPathSegment,
+  STREAM_NAME_PROBLEM,
+  streamNameProblem,
 } from "../../internal/path-fold.js";
 import {
   HIDDEN_CHARACTER_PROBLEM,
@@ -76,15 +78,17 @@ interface Entry {
  *
  * @remarks
  * Every path must be a canonical portable path below the project root, with
- * at most `RUN_SPEC_LIMITS.maxPathSegments` segments, no segment matching a
+ * at most `RUN_SPEC_LIMITS.maxPathSegments` segments, no `:` (which names an
+ * alternate data stream on Windows), no segment matching a
  * denied pattern and no segment shaped like a Windows 8.3 short name
  * (`GIT~1`), which could alias a denied name. The allowed paths of the lanes must not
  * repeat or nest, ignoring case and Unicode compatibility forms (NFKC). A
  * path is also a traversal when a segment would read as `..` after a host
  * strips trailing dots and spaces, maps compatibility characters (NFKC) or
  * separator look-alikes to ASCII, or decodes percent escapes. Overlap also
- * ignores what Windows ignores in a name: everything from the first `:` (an
- * alternate data stream) and trailing dots and spaces. Values are never
+ * ignores trailing dots and spaces, which Windows ignores in a name; a path
+ * with a `:` is refused before the overlap pass, and also reported as denied
+ * when its name without the stream suffix is denied. Values are never
  * rewritten; those readings are only compared. Names are folded by the
  * same function as `checkStepWrites`, so a name refused here is refused
  * after a step too.
@@ -118,12 +122,13 @@ export function checkPathRules(
     }) ??
     hiddenCharacterProblem(spec.projectRoot) ??
     traversalAliasProblem(spec.projectRoot) ??
+    streamNameProblem(spec.projectRoot) ??
     segmentsProblem(spec.projectRoot);
   if (rootProblem !== undefined) {
     issues.push(problemIssue(["projectRoot"], "projectRoot", rootProblem));
   }
   const rootDenied =
-    rootProblem === undefined || rootProblem === HIDDEN_CHARACTER_PROBLEM
+    rootProblem === undefined || hidesName(rootProblem)
       ? deniedPathReason(spec.projectRoot, denied)
       : undefined;
   if (rootDenied !== undefined) {
@@ -138,15 +143,16 @@ export function checkPathRules(
         portablePathProblem(path, { canonical: true }) ??
         hiddenCharacterProblem(path) ??
         traversalAliasProblem(path) ??
+        streamNameProblem(path) ??
         segmentsProblem(path);
       if (problem !== undefined) {
         issues.push(problemIssue(location, "allowed path", problem));
-        // A path that only hides a denied name is reported as both, so the
-        // reader sees that it names a secret file.
-        const hidden =
-          problem === HIDDEN_CHARACTER_PROBLEM
-            ? deniedPathReason(path, denied)
-            : undefined;
+        // A path that only hides a denied name, behind an invisible
+        // character or a stream suffix, is reported as both, so the reader
+        // sees that it names a secret file.
+        const hidden = hidesName(problem)
+          ? deniedPathReason(path, denied)
+          : undefined;
         if (hidden !== undefined) {
           issues.push(deniedIssue(location, "allowed path", hidden));
         }
@@ -186,6 +192,16 @@ function problemIssue(
 ): RunSpecIssue {
   const code = PROBLEM_CODES[problem] ?? "RUN_SPEC_PATH_INVALID";
   return runSpecIssue(code, path, `${what} ${problem}`);
+}
+
+/**
+ * Whether a path refused for `problem` can still name a denied entry once
+ * the refused part is dropped: an invisible character or a `:` stream suffix.
+ */
+function hidesName(problem: string): boolean {
+  return (
+    problem === HIDDEN_CHARACTER_PROBLEM || problem === STREAM_NAME_PROBLEM
+  );
 }
 
 /** Reports a path with more segments than `RUN_SPEC_LIMITS.maxPathSegments`. */

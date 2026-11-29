@@ -26,8 +26,12 @@ const SHORT_NAME_BASE_LENGTH = 8;
 /** Most segment names remembered per matcher, so the memo stays bounded. */
 const MAX_REMEMBERED_SEGMENTS = 4_096;
 
-/** Reason given for a path with a `:` in a segment. */
-const STREAM_NAME_PROBLEM =
+/**
+ * Reason given for a path with a `:` in a segment.
+ *
+ * @internal
+ */
+export const STREAM_NAME_PROBLEM =
   "must not contain a colon, which names an alternate data stream on Windows";
 
 /**

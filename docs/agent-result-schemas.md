@@ -181,7 +181,8 @@ and also:
   inside an owned path (a name with a zero-width character is already
   `STEP_WRITE_INVALID`);
 - a `:` anywhere is refused with `STEP_WRITE_INVALID` (on Windows it names an
-  alternate data stream);
+  alternate data stream), as the run spec refuses it in an allowed path with
+  `RUN_SPEC_PATH_INVALID`;
 - with `realPath`, the path is resolved through its symlinks, and refused
   with `STEP_WRITE_REAL_PATH_ESCAPE` when it lands outside the project or
   outside the owned paths, or cannot be resolved (a loop, or a resolver that

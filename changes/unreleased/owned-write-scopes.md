@@ -23,6 +23,12 @@
   whose allowed paths differ only in a compatibility form, such as
   `src/ﬁles` and `src/files`; before, only canonical composition (NFC) was
   folded for overlap.
+- **The run spec refuses a `:` in a path**: `validateRunSpec` now reports
+  `RUN_SPEC_PATH_INVALID` for an allowed path or `projectRoot` with a `:`
+  (an alternate data stream on Windows), as `checkStepWrites` refuses every
+  write below such a path. Before, `src/a:b` was accepted and
+  `src/api:stream` was only an overlap of `src/api`. A stream spelling of a
+  denied name, such as `.env::$DATA`, is still `RUN_SPEC_PATH_DENIED` too.
 
 ### Fixed
 
