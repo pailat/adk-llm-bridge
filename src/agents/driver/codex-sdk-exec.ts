@@ -28,8 +28,8 @@
  *
  * The copy is temporary: it stays until `@openai/codex-sdk` handles stdin
  * errors itself, and is removed once an SDK version with that fix is
- * verified (the fault tests pass on it without the copy). 0.172.0 still
- * writes the prompt with no listener; its `dist/` is the same as 0.167.2's.
+ * verified (the fault tests pass on it without the copy). 0.172.0 writes
+ * the prompt with no listener; its `dist/` is the same as 0.167.2's.
  *
  * This module imports only `node:` modules, so it also runs under Node's
  * type stripping (the fault tests load it that way).
@@ -52,7 +52,8 @@ export const CONTAINED_CODEX_SDK_VERSION = "0.172.0";
 /**
  * The `@openai/codex-sdk` versions the contained exec was copied from and
  * checked against. The driver refuses an SDK client on any other version.
- * 0.167.2 stays: its `dist/` is byte-identical to 0.172.0's.
+ * 0.167.2 is also accepted: its `dist/` is byte-identical to 0.172.0's, which
+ * the `codex-sdk-versions` CI job checks.
  */
 export const SUPPORTED_CODEX_SDK_VERSIONS: readonly string[] = [
   CONTAINED_CODEX_SDK_VERSION,

@@ -31,6 +31,12 @@ Guides and references for `adk-llm-bridge`. The package overview is in the
 | [Workflows and ADK's `Workflow`](workflow-adk-interop.md) | Using workflows with ADK agents, interrupts and delegation |
 | [Workflow run spec](workflow-run-spec.md) | Run specs for lanes jobs: validation, plan, error codes and JSON Schema (experimental, needs zod >= 4) |
 
+## Upstream reports
+
+| Document | Description |
+|----------|-------------|
+| [Codex SDK stdin EPIPE](upstream/codex-sdk-stdin-epipe.md) | Draft issue for openai/codex: the SDK writes the prompt to stdin with no `error` listener (not posted) |
+
 ## Contributing
 
 | Document | Description |

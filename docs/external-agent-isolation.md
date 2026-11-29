@@ -2121,7 +2121,8 @@ the same binary and abort signal. The result:
 The copy follows `@openai/codex-sdk` 0.172.0 (it was adapted from the 0.167.0
 exec path; 0.172.0 still writes the prompt with no `error` listener), and the
 driver uses it only on 0.172.0 and on 0.167.2, whose `dist/` is
-byte-identical. A test hashes the bytes of the installed SDK's
+byte-identical (a CI job runs the hash and fault tests on 0.167.2). A test
+hashes the bytes of the installed SDK's
 `dist/index.js` (its classes and the module-level helpers that build argv and
 env) and fails when any byte changes, so a bump re-reviews the copy; another test runs the SDK's own exec and fails once the `EPIPE` no
 longer escapes it, the sign to remove the copy. The optional peer is

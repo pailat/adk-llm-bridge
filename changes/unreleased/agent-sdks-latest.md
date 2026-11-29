@@ -11,7 +11,9 @@
   `EXTERNAL_AGENT_DEPENDENCY_MISSING` unless `allowUncontainedCodexSdk` is
   set, and `CODEX_SDK_INPUT_NOT_DELIVERED` stays the error for a prompt
   codex did not read. The optional peer `@anthropic-ai/claude-agent-sdk`
-  moves from `>=0.3.319 <0.4` to `>=0.3.332 <0.4` (Claude Code 2.1.332).
+  moves from `>=0.3.319 <0.4` to `>=0.3.332 <0.4` (Claude Code 2.1.332);
+  on 0.3.319 to 0.3.331, upgrade it to 0.3.332 or later, or your package
+  manager reports a peer conflict.
   `@google/genai` stays on 2.x (`>=2.29.1 <3`, development pin 2.32.0),
   because `@google/adk` 2.5.0 and adk-js `main` depend on `^2`.
 - **More `args` refused by the CLI drivers**: the flags these releases add

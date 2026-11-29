@@ -69,7 +69,8 @@ describe("the Codex SDK version the containment copies", () => {
  * `flattenConfigOverrides`, `toTomlValue`, `formatTomlKey`, `prependPathDirs`,
  * `pathEnvKey`, `findCodexPath`, `normalizeInput`), and does not depend on how
  * the runtime prints a function. Reviewed on `@openai/codex-sdk` 0.172.0,
- * whose `dist/` is byte-identical to 0.167.2.
+ * whose `dist/` is byte-identical to 0.167.2; the `codex-sdk-versions` CI job
+ * runs this test on 0.167.2.
  */
 const REVIEWED_CODEX_SDK_DIST_SHA256 =
   "340f42940ffd5c7b31e6e11a159517339c048d30577d88cafeac976cd620f6a4";
@@ -466,11 +467,19 @@ describe("the installed SDK version at run time", () => {
 
   test("is read from the resolved package", () => {
     expect(installedCodexSdkVersion()).toBe(CONTAINED_CODEX_SDK_VERSION);
-    // 0.167.2 stays supported: its dist/ is byte-identical to 0.172.0's.
-    expect(SUPPORTED_CODEX_SDK_VERSIONS).toEqual([
-      CONTAINED_CODEX_SDK_VERSION,
-      "0.167.2",
-    ]);
+    // The optional peer accepts exactly the versions the driver contains.
+    const peer = (
+      JSON.parse(
+        readFileSync(resolve(import.meta.dir, "../../../package.json"), "utf8"),
+      ) as { peerDependencies: Record<string, string> }
+    ).peerDependencies["@openai/codex-sdk"];
+    expect(
+      peer
+        ?.split("||")
+        .map((v) => v.trim())
+        .sort(),
+    ).toEqual([...SUPPORTED_CODEX_SDK_VERSIONS].sort());
+    expect(SUPPORTED_CODEX_SDK_VERSIONS).toContain(CONTAINED_CODEX_SDK_VERSION);
   });
 
   test("another version is reported before the shape of its exec", () => {
