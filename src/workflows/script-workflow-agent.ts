@@ -24,6 +24,7 @@ import type {
 import type { WorkflowEvent } from "./events.js";
 import { isWorkflowEvent } from "./events.js";
 import { attachCause } from "./internal/error-support.js";
+import { routeStepResumesToWorkflow } from "./internal/route-step-resumes.js";
 import { WORKFLOW_AGENT_BRAND } from "./internal/workflow-agent-brand.js";
 import {
   invocationContextForNode,
@@ -148,6 +149,7 @@ export class ScriptWorkflowAgent extends BaseAgent {
     this.#declaredAgents = new Map(
       subAgents.map((agent) => [agent.name, agent]),
     );
+    routeStepResumesToWorkflow(this);
     if (config.createAgentFactory && config.gateway) {
       throw new WorkflowError(
         "WORKFLOW_DEFINITION_INVALID",

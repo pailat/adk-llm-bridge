@@ -5,6 +5,7 @@ import {
   type BaseLlmConnection,
   createEvent,
   createEventActions,
+  determineAgentForResumption,
   type Event,
   FunctionTool,
   InMemoryRunner,
@@ -18,6 +19,7 @@ import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   resetIdProvider,
   SequentialAgent,
+  type Session,
   setIdProvider,
 } from "@google/adk";
 import { type Content, FinishReason } from "@google/genai";
@@ -34,6 +36,32 @@ import {
 import type { ExternalAgentPermissionPolicy } from "../../src/agents/permissions/schema.js";
 import { CODEX_PROVIDER } from "../../src/agents/provider/schema.js";
 import { fromPartial } from "../helpers/partial.js";
+
+/**
+ * Whether the installed ADK routes a user's functionResponse to the agent that
+ * made the call without a resumable app. `@google/adk` 2.5.0 does not; its
+ * main branch does (the Runner's `determineAgentForResumption`).
+ */
+function routesUserAnswerToCaller(root: BaseAgent, caller: string): boolean {
+  const call = createEvent({
+    author: caller,
+    content: {
+      role: "model",
+      parts: [{ functionCall: { id: "probe-call", name: "probe", args: {} } }],
+    },
+  });
+  const answer = createEvent({
+    author: "user",
+    content: {
+      role: "user",
+      parts: [
+        { functionResponse: { id: "probe-call", name: "probe", response: {} } },
+      ],
+    },
+  });
+  const session = fromPartial<Session>({ events: [call, answer] });
+  return determineAgentForResumption(session, root).name === caller;
+}
 
 class CaptureDriver implements ExternalAgentDriver {
   readonly providerId = CODEX_PROVIDER.id;
@@ -1555,7 +1583,7 @@ describe("ToolGateway sub-agent interrupts", () => {
     ).toBe(true);
   });
 
-  test("without a resumable app the answer is not replayed into a fresh delegation", async () => {
+  test("without a resumable app the answer follows ADK's routing of a user's functionResponse", async () => {
     const { agent: deployer, executed } = confirmingDeployer();
     const coordinator = new ExternalAgent({
       name: "coordinator",
@@ -1618,6 +1646,12 @@ describe("ToolGateway sub-agent interrupts", () => {
       ],
     });
 
+    if (routesUserAnswerToCaller(coordinator, "deployer")) {
+      // The answer resumes the sub-agent that asked, as in a resumable app.
+      expect(executed).toEqual([{ env: "prod" }]);
+      expect(confirmationIds(second)).toEqual([]);
+      return;
+    }
     // The coordinator restarts and the new delegation asks again: fail closed.
     expect(executed).toEqual([]);
     const [secondId] = confirmationIds(second);

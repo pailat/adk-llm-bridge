@@ -1223,6 +1223,16 @@ function createChildInvocationContext({
 const delegatedSessionParents = new WeakMap<Session, Session>();
 
 /**
+ * Whether `session` is a child session a gateway built for a delegation, as
+ * opposed to a session the ADK Runner owns.
+ *
+ * @internal
+ */
+export function isDelegatedSession(session: Session | undefined): boolean {
+  return session !== undefined && delegatedSessionParents.has(session);
+}
+
+/**
  * The session a delegated run's events finally reach: the session itself, or,
  * for a child session the gateway built, the first ancestor that is not one.
  * Nothing may append to a child session through the context's

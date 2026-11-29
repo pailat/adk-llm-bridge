@@ -7,6 +7,7 @@ import {
 import { AgentInvocationGateway } from "../runtime/agent-invocation-gateway.js";
 import type { WorkflowCheckpointStore } from "./checkpoint/store.js";
 import type { TrustedWorkflowDefinition } from "./definition.js";
+import { routeStepResumesToWorkflow } from "./internal/route-step-resumes.js";
 import { WORKFLOW_AGENT_BRAND } from "./internal/workflow-agent-brand.js";
 import {
   invocationContextForNode,
@@ -111,6 +112,7 @@ export class WorkflowAgent extends BaseAgent {
     this.#declaredAgents = new Map(
       subAgents.map((agent) => [agent.name, agent]),
     );
+    routeStepResumesToWorkflow(this);
     this.#gateway =
       config.gateway ??
       new AgentInvocationGateway({
