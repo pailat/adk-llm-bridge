@@ -309,7 +309,12 @@ publishing and provenance, and creates the GitHub release from `CHANGELOG.md`.
 1. Update `version` in `package.json`.
 2. Set the `adk-llm-bridge` range in every `examples/*/package.json` to
    `^X.Y.Z` (`tests/docs/examples-dependencies.test.ts` checks it against
-   `package.json`).
+   `package.json`). In the same commit, move an example's SDK pin (for
+   instance `@openai/codex-sdk`) to a version the previous release does not
+   accept, and the README line that names it. Before the release, a copied
+   example installs the published bridge, so its pins must stay inside the
+   published peer ranges; CI does not catch this because
+   `scripts/check-examples.sh` installs the packed tarball of the commit.
 3. Assemble the changelog fragments into `CHANGELOG.md`:
    ```bash
    bun scripts/changelog.ts preview      # the notes the release gets
