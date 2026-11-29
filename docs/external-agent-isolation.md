@@ -643,8 +643,8 @@ would widen the run another way:
 
 | Driver | Refused besides the policy flags |
 |---|---|
-| `ClaudeCliDriver` | `--agents` and `--agent` (a subagent definition carries its own tools, permission mode, MCP servers and hooks), `--plugin-url`, `--permission-prompts`, `--worktree`/`-w` (the session root moves to the repository's `.claude/worktrees`, outside a working directory below the repository root), `--remote-control`, `--cloud`, `--teleport` and `--environment` (the session runs or is driven somewhere else). |
-| `CodexCliDriver` | `--approve-for-me` and its hidden alias `--not-so-yolo`, `--dangerously-bypass-hook-trust`, `--ignore-rules` (the user and project execpolicy `.rules` files, with their forbidden commands and network rules, are not loaded), `--worktree` (the working root moves under `CODEX_HOME`), a `-c` override of `approvals_reviewer`, `default_permissions`, `permissions` or `agents` (agent roles load their own config files), and a positional word (see below). |
+| `ClaudeCliDriver` | `--agents` and `--agent` (a subagent definition carries its own tools, permission mode, MCP servers and hooks), `--plugin-url`, `--permission-prompts`, `--worktree`/`-w` (the session root moves to the repository's `.claude/worktrees`, outside a working directory below the repository root), `--remote-control`, `--cloud`, `--teleport` and `--environment` (the session runs or is driven somewhere else), `--managed-settings-in-initialize` and `--initialize-fields` (managed settings, settings or denied tools come from an initialize request instead of the driver's flags), `--hold-repository-while-parked` (a parked checkout keeps its own MCP servers, plugins, hooks and credential helpers). |
+| `CodexCliDriver` | `--approve-for-me` and its hidden alias `--not-so-yolo`, `--dangerously-bypass-hook-trust`, `--ignore-rules` (the user and project execpolicy `.rules` files, with their forbidden commands and network rules, are not loaded), `--worktree` (the working root moves under `CODEX_HOME`), `--remote` and `--remote-auth-token-env` (the session runs on an existing app server, under its sandbox and approvals), a `-c` override of `approvals_reviewer`, `default_permissions`, `permissions` or `agents` (agent roles load their own config files), and a positional word (see below). |
 
 A cluster of one-letter flags is split the way the CLI parses it, so `-pw`
 (Claude) and `-hs danger-full-access` (Codex) are refused too, while a flag
@@ -678,10 +678,12 @@ starts. `ClaudeAgentSdkDriver` is not affected: its SDK passes the session
 id as `--resume=<id>`.
 
 The list is a denylist: a flag a later CLI adds is not on it. It was
-reviewed against Claude Code 2.1.322 and codex-cli 0.167.2 (the `--help` of
-each), with `@anthropic-ai/claude-agent-sdk` 0.3.319 (bundling Claude Code
-2.1.319) and `@openai/codex-sdk` 0.167.2 (bundling `@openai/codex` 0.167.2)
-installed. A test fails when the installed SDKs, the CLIs they bundle or the
+reviewed against Claude Code 2.1.332 and codex-cli 0.172.0, with
+`@anthropic-ai/claude-agent-sdk` 0.3.332 (bundling Claude Code 2.1.332) and
+`@openai/codex-sdk` 0.172.0 (bundling `@openai/codex` 0.172.0) installed.
+This review compared the option definitions in the bundled binaries with
+those of the previous review (Claude Code 2.1.319, codex-cli 0.167.2), not
+a run of each `--help`. A test fails when the installed SDKs, the CLIs they bundle or the
 peer ranges in `package.json` change, so the list is reviewed again on each
 bump. Two limits remain:
 
@@ -866,8 +868,8 @@ The Codex SDK driver's own `baseUrl` and `apiKey` options are not refused:
 they are endpoint and credential choices the host makes on purpose, not model
 ids.
 
-The tables were reviewed against Claude Code 2.1.319 (the CLI the Agent SDK
-bundles) and codex-cli 0.167.2; the version-bump test covers them with the
+The tables were reviewed against Claude Code 2.1.332 (the CLI the Agent SDK
+bundles) and codex-cli 0.172.0; the version-bump test covers them with the
 policy flag lists.
 
 ### Model variables in the environment
@@ -1808,7 +1810,7 @@ What to run instead depends on the CLI:
 | CLI | Supported route on Windows |
 |---|---|
 | Claude | The native `claude.exe` from Claude's native installer. Put it on `PATH` or set `command` to its path. |
-| Codex | The native `codex.exe` inside the `@openai/codex` package: `<npm root -g>\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe` (`codex-win32-arm64` and `aarch64-pc-windows-msvc` on ARM). That is the layout of `@openai/codex` 0.167.2, read from the `@openai/codex-sdk` 0.167.2 lookup this package pins; older versions keep it at `vendor\<triple>\codex\codex.exe`. It was not checked on a Windows machine. To find it for another version, search `npm root -g` for `codex.exe`. Set `command` to its path. |
+| Codex | The native `codex.exe` inside the `@openai/codex` package: `<npm root -g>\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe` (`codex-win32-arm64` and `aarch64-pc-windows-msvc` on ARM). That is the layout of `@openai/codex` 0.172.0 (and 0.167.2), read from the `@openai/codex-sdk` 0.172.0 lookup this package pins; older versions keep it at `vendor\<triple>\codex\codex.exe`. It was not checked on a Windows machine. To find it for another version, search `npm root -g` for `codex.exe`. Set `command` to its path. |
 
 ### Interpreter and entry
 
@@ -2116,24 +2118,29 @@ the same binary and abort signal. The result:
 - A prompt codex did not read in any other way is `CODEX_SDK_INPUT_NOT_DELIVERED`.
   A codex that closed stdin and kept running is stopped.
 
-The copy follows `@openai/codex-sdk` 0.167.2 (it was adapted from the 0.167.0
-exec path), and the driver uses it only on that version. The optional peer is
-exactly `0.167.2`, and on each run the
+The copy follows `@openai/codex-sdk` 0.172.0 (it was adapted from the 0.167.0
+exec path; 0.172.0 still writes the prompt with no `error` listener), and the
+driver uses it only on 0.172.0 and on 0.167.2, whose `dist/` is
+byte-identical. A test hashes the source of the installed SDK's `CodexExec`,
+`Thread` and `Codex` classes and fails when it changes, so a bump re-reviews
+the copy; another test runs the SDK's own exec and fails once the `EPIPE` no
+longer escapes it, the sign to remove the copy. The optional peer is
+exactly `0.167.2 || 0.172.0`, and on each run the
 driver also reads the installed SDK's version (from the `package.json` beside
 the resolved `@openai/codex-sdk` entry, once per process), because a package
 manager can still install another one. The run is refused with
 `EXTERNAL_AGENT_DEPENDENCY_MISSING`, before codex starts, when:
 
 - the installed version is another one, such as 0.167.1. Its exec may build a
-  different command line, so the driver does not run the 0.167.2 copy for it.
-  The message names the supported version, the installed one and the ways
-  forward: install `@openai/codex-sdk@0.167.2`, set
+  different command line, so the driver does not run the 0.172.0 copy for it.
+  The message names the supported versions, the installed one and the ways
+  forward: install `@openai/codex-sdk@0.172.0`, set
   `allowUncontainedCodexSdk: true`, or use `CodexCliDriver`;
 - the version cannot be read. The driver finds the SDK with
   `import.meta.resolve`, so a bundler that rewrites or drops that call (or
   inlines the SDK without its `package.json`) makes every Codex SDK run fail
   closed with this message. Keep `@openai/codex-sdk` external to the bundle;
-- the version is 0.167.2 but the client's exec does not have the 0.167.2
+- the version is supported but the client's exec does not have the 0.172.0
   fields.
 
 The version checked is the one the bridge resolves, not the copy a prebuilt
@@ -2156,10 +2163,10 @@ read) instead of being refused. Such a run goes through the SDK's own exec
 **without the containment**: a codex that exits, is aborted or closes stdin
 before it has read the prompt can again end the host process with an uncaught
 `EPIPE`. The driver logs one `CODEX_SDK_UNCONTAINED` warning per driver
-instance. On 0.167.2 the option changes nothing: the contained copy is still
-used, and a client whose exec does not match 0.167.2 is still refused.
+instance. On 0.172.0 and 0.167.2 the option changes nothing: the contained
+copy is still used, and a client whose exec does not match is still refused.
 
-The optional peer is exactly `0.167.2`, so npm (7 and later) fails with
+The optional peer is exactly `0.167.2 || 0.172.0`, so npm (7 and later) fails with
 `ERESOLVE` when another version is installed beside the bridge. With npm,
 override the bridge's peer with the version the host installs:
 
@@ -2182,12 +2189,14 @@ without failing on the peer.
 
 #### Supporting a new SDK version
 
-A new 0.167.x patch (or a later release) becomes supported when it is added to
-the verified list, `SUPPORTED_CODEX_SDK_VERSIONS` in
-`src/agents/driver/codex-sdk-exec.ts`, together with the exact peer range. That
-happens only after the copied `CodexExec.run` is compared with the new SDK's,
-and the pin test (`tests/agents/driver/codex-sdk-exec.test.ts`) and the fault
-tests (`tests/agents/driver/codex-sdk-epipe.test.ts`) pass on it.
+A new release becomes supported when it is added to the verified list,
+`SUPPORTED_CODEX_SDK_VERSIONS` in `src/agents/driver/codex-sdk-exec.ts`,
+together with the exact peer range. That happens only after the copied
+`CodexExec.run` is compared with the new SDK's, the source hashes in the pin
+test (`tests/agents/driver/codex-sdk-exec.test.ts`) are recorded again, and
+the fault tests (`tests/agents/driver/codex-sdk-epipe.test.ts`) pass on it.
+The agent SDKs are grouped in Dependabot, so a bump arrives as one pull
+request that runs these tests.
 
 The copy is temporary. It stays until `@openai/codex-sdk` handles stdin errors
 itself, and is removed once an SDK version with that fix is verified: the

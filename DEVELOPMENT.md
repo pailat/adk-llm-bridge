@@ -258,6 +258,48 @@ functions.
 Extend `BaseProviderLlm` (see `src/providers/anthropic/`) and add request and
 response converters for the SDK format. Then follow steps 3 to 5 above.
 
+## Upgrading the agent SDKs
+
+Dependabot groups `@anthropic-ai/claude-agent-sdk`, `@openai/codex-sdk`,
+`@google/adk`, `@google/genai` and `@opentelemetry/api` into one weekly pull
+request (`agent-sdks` in `.github/dependabot.yml`), so the full CI runs on
+the combination. It bumps the devDependencies; the peer ranges in
+`package.json` move by hand, when these tests ask:
+
+- `tests/agents/driver/pinned-flags-review.test.ts` fails on any new Claude
+  Agent SDK, Codex SDK or bundled CLI version until the `args` denylists in
+  `claude-cli.ts`, `codex-cli.ts` and `model.ts` are reviewed against it
+  (see [Extra args](docs/external-agent-isolation.md#extra-args)).
+- `tests/agents/driver/codex-sdk-exec.test.ts` pins the installed
+  `@openai/codex-sdk` version and the SHA-256 of its `CodexExec`, `Thread`
+  and `Codex` source. On a change, compare `CodexExec.run` with the
+  contained copy in `src/agents/driver/codex-sdk-exec.ts`, port what
+  changed, then record the version and the hashes again.
+- `tests/agents/driver/codex-sdk-epipe.test.ts` runs the SDK's own exec
+  against a codex that exits mid-prompt and expects the uncaught `EPIPE`.
+  When it fails, the SDK handles stdin errors itself: delete the contained
+  copy and use the SDK's exec, keeping `CODEX_SDK_INPUT_NOT_DELIVERED` as the
+  mapped error. Until then, the text for the upstream report is in
+  [docs/upstream/codex-sdk-stdin-epipe.md](docs/upstream/codex-sdk-stdin-epipe.md).
+
+The `claude-sdk-range` CI job runs the Claude suite on the lowest version the
+Claude Agent SDK peer range accepts and on the latest one inside it. Raise
+the floor (the peer range, `sdkPeerRange` and the reviewed versions in
+`claude-cli.ts`) only to a version that passes the whole suite.
+
+### `@google/genai` stays on 2.x
+
+`@google/adk` 2.5.0 and the adk-js `main` branch depend on
+`@google/genai` `^2.29.1`, and the bridge passes `@google/genai` types and
+objects to ADK, so both must resolve the same major. The peer stays
+`>=2.29.1 <3` and the devDependency on the latest 2.x until an ADK release
+moves to 3.x. Dependabot ignores `@google/genai` majors for that reason.
+
+The non-blocking `genai-canary` CI job builds ADK `main` with
+`@google/genai` 3, installs both in the bridge without saving them, and
+writes to the job summary whether ADK builds, whether the bridge type
+checks, and which tests fail. Read that summary before moving the peer.
+
 ## Release Checklist
 
 Releases are tag-driven: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`,

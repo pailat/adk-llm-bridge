@@ -470,7 +470,7 @@ describe("the Claude model environment is refused by pattern", () => {
     expect(isClaudeModelEnv("CLAUDE_CODE_3P_X")).toBe(true);
     expect(isClaudeModelEnv("PATH")).toBe(false);
     expect(isClaudeModelEnv("CLAUDE_CODE_TMPDIR")).toBe(false);
-    expect(CLAUDE_MODEL_ENV_RULE.review).toContain("2.1.319");
+    expect(CLAUDE_MODEL_ENV_RULE.review).toContain("2.1.332");
   });
 });
 

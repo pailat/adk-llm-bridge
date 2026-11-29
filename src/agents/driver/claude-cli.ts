@@ -126,6 +126,13 @@ const CLAUDE_CLI_PINNED_FLAGS: PinnedFlags = {
     "--environment",
     "--ide",
     "--chrome",
+    // Claude Code 2.1.332: read managed settings, settings or denied tools
+    // from an initialize request instead of the pinned flags, or keep a
+    // parked checkout's own MCP servers, plugins, hooks and credential
+    // helpers.
+    "--managed-settings-in-initialize",
+    "--initialize-fields",
+    "--hold-repository-while-parked",
   ],
   // Commander reads `-pw` as `-p -w`.
   booleanShortFlags: ["-c", "-h", "-p", "-v"],
@@ -141,11 +148,11 @@ const CLAUDE_CLI_PINNED_FLAGS: PinnedFlags = {
  * @internal
  */
 export const CLAUDE_CLI_PINNED_FLAGS_REVIEW = Object.freeze({
-  reviewedCliVersion: "2.1.322",
+  reviewedCliVersion: "2.1.332",
   sdkPackage: "@anthropic-ai/claude-agent-sdk",
-  sdkPeerRange: ">=0.3.319 <0.4",
-  reviewedSdkVersion: "0.3.319",
-  reviewedBundledCliVersion: "2.1.319",
+  sdkPeerRange: ">=0.3.332 <0.4",
+  reviewedSdkVersion: "0.3.332",
+  reviewedBundledCliVersion: "2.1.332",
 });
 
 /** Marks the first parsed output line of a run, so `started` goes out with it. */

@@ -281,15 +281,16 @@ export interface CodexSdkDriverConfig {
   allowUnenforcedPaths?: boolean;
   /**
    * Opt-in: run an installed `@openai/codex-sdk` version the driver cannot
-   * contain (any version other than 0.167.2, or one it cannot read) through
-   * the SDK's own exec, **without the containment**. Without it such a run is
-   * refused with `EXTERNAL_AGENT_DEPENDENCY_MISSING`.
+   * contain (any version other than 0.172.0 and 0.167.2, or one it cannot
+   * read) through the SDK's own exec, **without the containment**. Without
+   * it such a run is refused with `EXTERNAL_AGENT_DEPENDENCY_MISSING`.
    *
    * With it, a codex that exits, is aborted or closes stdin before it reads
    * the prompt can end the host process with an uncaught `EPIPE` from the
    * SDK. The driver logs one `CODEX_SDK_UNCONTAINED` warning per driver
-   * instance. On 0.167.2 the option changes nothing: the contained exec is
-   * still used, and a client whose exec it cannot contain is still refused.
+   * instance. On 0.172.0 and 0.167.2 the option changes nothing: the
+   * contained exec is still used, and a client whose exec it cannot contain
+   * is still refused.
    *
    * @defaultValue false
    */
@@ -369,11 +370,12 @@ const CODEX_SDK_INSTALL = "npm install @openai/codex-sdk";
  * The SDK writes the prompt to codex's stdin without handling a write error,
  * so a codex gone before it read the prompt would end the host with an
  * uncaught `EPIPE`. The driver replaces the client's exec with a contained
- * copy of the SDK 0.167.2 exec path: such a run ends with
+ * copy of the SDK 0.172.0 exec path: such a run ends with
  * `CODEX_SDK_INPUT_NOT_DELIVERED` (or `CODEX_SDK_ERROR` for a non-zero exit of
  * codex's own). The copy is used only on the installed SDK versions it was
- * copied from (0.167.2, read at run time); another version, or a client
- * whose exec it cannot contain, is refused with
+ * checked against (0.172.0, and 0.167.2 whose exec is identical, read at run
+ * time); another version, or a client whose exec it cannot contain, is
+ * refused with
  * `EXTERNAL_AGENT_DEPENDENCY_MISSING` before codex starts, unless
  * `allowUncontainedCodexSdk` runs another version uncontained. The copy is
  * temporary, until the SDK handles stdin errors itself.

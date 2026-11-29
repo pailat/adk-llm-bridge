@@ -1,5 +1,5 @@
 /**
- * The contained Codex exec copies `@openai/codex-sdk` 0.167.2 internals. These
+ * The contained Codex exec copies `@openai/codex-sdk` 0.172.0 internals. These
  * tests pin that version, check that the copy sends the argv and env the SDK
  * sends, and check how `CodexSdkDriver` installs it and fails closed when it
  * cannot.
@@ -58,6 +58,82 @@ describe("the Codex SDK version the containment copies", () => {
             `@openai/codex-sdk is ${manifest.version}, the contained exec copies ${CONTAINED_CODEX_SDK_VERSION}: re-review the copied CodexExec.run in src/agents/driver/codex-sdk-exec.ts against the new SDK, then add the version to SUPPORTED_CODEX_SDK_VERSIONS`,
           ];
     expect(mismatch).toEqual([]);
+  });
+});
+
+/**
+ * The SHA-256 of the source of the SDK classes the contained exec mirrors, as
+ * the runtime prints them (`Function.prototype.toString`): `CodexExec` (argv,
+ * env, spawn and the stdin write), `Thread` (the arguments it passes to
+ * `exec.run`) and `Codex` (how it builds the exec). Reviewed on
+ * `@openai/codex-sdk` 0.172.0, whose `dist/` is byte-identical to 0.167.2.
+ */
+const REVIEWED_CODEX_SDK_SOURCE_SHA256 = {
+  CodexExec: "1417c72a4949f0c2a69eae6a7c1664c2055b2d519a5736b6ca30cf60a34862eb",
+  Thread: "7d34c6864f95df29d963647c1302aa3d8bf050c2c0adc58b7cc6d3a397931801",
+  Codex: "fb310d520f3f315bd0d577b7a7db349a5a836369d1cd5ea8737cc924c2e139dc",
+} as const;
+
+/** The keys `Thread` passes to `exec.run` on 0.172.0 (`CodexExecArgs`). */
+const REVIEWED_CODEX_EXEC_ARG_KEYS = [
+  "additionalDirectories",
+  "apiKey",
+  "approvalPolicy",
+  "baseUrl",
+  "cyberAccessProgram",
+  "images",
+  "input",
+  "model",
+  "modelReasoningEffort",
+  "networkAccessEnabled",
+  "outputSchemaFile",
+  "sandboxMode",
+  "signal",
+  "skipGitRepoCheck",
+  "threadId",
+  "threadSource",
+  "webSearchEnabled",
+  "webSearchMode",
+  "workingDirectory",
+];
+
+describe("the SDK exec the contained copy mirrors", () => {
+  test("has the reviewed source (a change must re-review the copy, or drop it once stdin errors are handled)", () => {
+    const client = new Codex({ codexPathOverride: "/opt/codex" });
+    const exec = (client as unknown as { exec: object }).exec;
+    const thread = client.startThread();
+    const sha256 = (source: string) =>
+      new Bun.CryptoHasher("sha256").update(source).digest("hex");
+    const actual = {
+      CodexExec: sha256(exec.constructor.toString()),
+      Thread: sha256(thread.constructor.toString()),
+      Codex: sha256(client.constructor.toString()),
+    };
+    const changed = Object.entries(actual)
+      .filter(
+        ([name, hash]) =>
+          REVIEWED_CODEX_SDK_SOURCE_SHA256[
+            name as keyof typeof REVIEWED_CODEX_SDK_SOURCE_SHA256
+          ] !== hash,
+      )
+      .map(
+        ([name, hash]) =>
+          `@openai/codex-sdk ${name} changed (sha256 ${hash}): re-review src/agents/driver/codex-sdk-exec.ts against it (argv, env, spawn options, the stdin write; delete the copy if the SDK now listens for stdin errors), then record the new hash here`,
+      );
+    expect(changed).toEqual([]);
+  });
+
+  test("receives the reviewed arguments from Thread", async () => {
+    const client = new Codex({ codexPathOverride: "/opt/codex" });
+    let keys: string[] = [];
+    (client as unknown as { exec: unknown }).exec = {
+      // biome-ignore lint/correctness/useYield: records the call, yields nothing.
+      async *run(args: Record<string, unknown>) {
+        keys = Object.keys(args).sort();
+      },
+    };
+    await client.startThread().run("go");
+    expect(keys).toEqual(REVIEWED_CODEX_EXEC_ARG_KEYS);
   });
 });
 
@@ -217,7 +293,7 @@ describe("containCodexSdkClient", () => {
     expect(containCodexSdkClient(null)).toBe("not-sdk");
   });
 
-  test("reports an exec that lacks any one field of SDK 0.167.2", () => {
+  test("reports an exec that lacks any one field of SDK 0.172.0", () => {
     const fields = {
       executablePath: "/opt/codex",
       pathDirs: [],
@@ -235,7 +311,7 @@ describe("containCodexSdkClient", () => {
     }
   });
 
-  test("reports an exec whose fields differ from SDK 0.167.2", () => {
+  test("reports an exec whose fields differ from SDK 0.172.0", () => {
     const client = { exec: { run() {}, executablePath: "/opt/codex" } };
     expect(containCodexSdkClient(client)).toBe("unknown-shape");
     expect(client.exec).not.toBeInstanceOf(ContainedCodexExec);
@@ -380,7 +456,11 @@ describe("the installed SDK version at run time", () => {
 
   test("is read from the resolved package", () => {
     expect(installedCodexSdkVersion()).toBe(CONTAINED_CODEX_SDK_VERSION);
-    expect(SUPPORTED_CODEX_SDK_VERSIONS).toEqual([CONTAINED_CODEX_SDK_VERSION]);
+    // 0.167.2 stays supported: its dist/ is byte-identical to 0.172.0's.
+    expect(SUPPORTED_CODEX_SDK_VERSIONS).toEqual([
+      CONTAINED_CODEX_SDK_VERSION,
+      "0.167.2",
+    ]);
   });
 
   test("another version is reported before the shape of its exec", () => {
@@ -398,7 +478,13 @@ describe("the installed SDK version at run time", () => {
   });
 
   test("an SDK client on another version is not contained", () => {
-    for (const sdkVersion of ["0.167.0", "0.167.1", "0.168.0", undefined]) {
+    for (const sdkVersion of [
+      "0.167.0",
+      "0.167.1",
+      "0.168.0",
+      "0.172.1",
+      undefined,
+    ]) {
       const client = new Codex({ codexPathOverride: "/opt/codex" });
       expect([
         sdkVersion,
@@ -420,10 +506,12 @@ describe("the installed SDK version at run time", () => {
         const report = runVersionHost([installed]);
         expect(report.turns).toBe(0);
         expect(report.codes).toEqual([EXTERNAL_AGENT_DEPENDENCY_MISSING]);
-        expect(report.message).toContain("@openai/codex-sdk 0.167.2");
+        expect(report.message).toContain(
+          "@openai/codex-sdk 0.172.0 or 0.167.2",
+        );
         expect(report.message).toContain(shown);
         expect(report.message).toContain(
-          "npm install @openai/codex-sdk@0.167.2",
+          "npm install @openai/codex-sdk@0.172.0",
         );
         expect(report.message).toContain("allowUncontainedCodexSdk: true");
         expect(report.message).toContain("new CodexCliDriver(...)");
@@ -457,20 +545,22 @@ describe("the installed SDK version at run time", () => {
     ).toThrow(/allowUncontainedCodexSdk must be a boolean/);
   });
 
-  test(
-    "allowUncontainedCodexSdk on 0.167.2 still runs the contained exec, with no warning",
-    () => {
-      const report = runVersionHost(["0.167.2", "allow", normalStub, "2"]);
-      expect(report.codes).toEqual([]);
-      expect(report.exitCodes).toEqual([0, 0]);
-      expect(report.execRuns).toBe(0);
-      expect(report.contained).toBe(true);
-      expect(report.warnings).toEqual([]);
-    },
-    HOST_TIMEOUT_MS,
-  );
+  for (const version of SUPPORTED_CODEX_SDK_VERSIONS) {
+    test(
+      `allowUncontainedCodexSdk on ${version} still runs the contained exec, with no warning`,
+      () => {
+        const report = runVersionHost([version, "allow", normalStub, "2"]);
+        expect(report.codes).toEqual([]);
+        expect(report.exitCodes).toEqual([0, 0]);
+        expect(report.execRuns).toBe(0);
+        expect(report.contained).toBe(true);
+        expect(report.warnings).toEqual([]);
+      },
+      HOST_TIMEOUT_MS,
+    );
+  }
 
-  test("allowUncontainedCodexSdk on 0.167.2 still refuses an exec it cannot contain", async () => {
+  test("allowUncontainedCodexSdk on 0.172.0 still refuses an exec it cannot contain", async () => {
     let started = 0;
     const events = await drain(
       new CodexSdkDriver({
