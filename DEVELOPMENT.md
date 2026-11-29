@@ -49,6 +49,7 @@ bun install
 |---------|-------------|
 | `bun run build` | Build the package to `dist/` and fix the private declarations |
 | `bun run test` | Run all tests |
+| `bun run test:after-build` | Rerun the tests that load examples, with `dist/` built (`bun run ci` runs it after the build) |
 | `bun run typecheck` | Type check `src/` only |
 | `bun run typecheck:all` | Type check `src/` and `tests/` |
 | `bun run typecheck:conformance` | Type check the runtime conformance runner |
@@ -287,7 +288,9 @@ publishing and provenance, and creates the GitHub release from `CHANGELOG.md`.
    name), the runs it failed in, and whether it failed in every run or only
    some. A run that has not exited after 15 minutes
    (`FLAKE_AUDIT_RUN_TIMEOUT_S`) is stopped and counted as red. Every run
-   must be green. If a test is quarantined (skipped)
+   must be green. Keep the `dist/` that step 4 built: the tests that load
+   an example resolve `adk-llm-bridge` to `src/` with or without it. If a
+   test is quarantined (skipped)
    instead of fixed, list it in the release notes.
 6. Check the examples against the packed build (see
    [Running Examples Locally](#running-examples-locally)):
