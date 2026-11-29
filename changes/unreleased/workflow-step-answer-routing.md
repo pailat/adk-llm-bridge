@@ -9,9 +9,12 @@
   the asking agent of a `SequentialAgent` step), so the answer ran that agent
   on its own and the waiting workflow never resumed: the turn yielded no
   workflow events. Now, when the Runner hands an agent below a workflow a turn
-  that answers a call that agent made, in a session the workflow ran in, the
-  outermost workflow above it runs instead, across any non-workflow agents
-  between nested workflows, and resumes the waiting step with the answer. Any
-  other run of such an agent is not affected: its workflow running it, a text
-  turn on a `Runner` rooted at it, an `AgentTool` that wraps it, or an answer
-  in a session the workflow never ran in.
+  that answers a call that agent made in a workflow's run, the outermost
+  workflow above it that took part in that run (the Runner's root, when it is
+  a nested workflow) runs instead and resumes the waiting step with the
+  answer. Any other run of such an agent is not affected: its workflow running
+  it (also through a custom `gateway` that runs it on the Runner's session), a
+  text turn on a `Runner` rooted at it, an `AgentTool` that wraps it, or an
+  answer to a call it made on its own `Runner`, even in a session a workflow
+  ran in. Live runs (`runLive`) are not covered: their answers arrive through
+  the live request queue.

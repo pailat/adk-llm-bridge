@@ -6,13 +6,18 @@ import {
   createEvent,
   type Event,
   InMemorySessionService,
-  type InvocationContext,
+  InvocationContext,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
   Runner,
   SequentialAgent,
   type ToolContext,
 } from "@google/adk";
 import type { Content } from "@google/genai";
+import {
+  AgentInvocationGateway,
+  type AgentInvocationRequest,
+  type AgentInvocationResult,
+} from "../../src/runtime/agent-invocation-gateway.js";
 import {
   defineScriptWorkflow,
   defineWorkflow,
@@ -32,6 +37,7 @@ import { WorkflowAgent } from "../../src/workflows/workflow-agent.js";
 /** Asks for input (`adk_request_input`) unless the turn answers it. */
 class AskAgent extends BaseAgent {
   calls = 0;
+  callId = "ask-1";
 
   constructor(config: Partial<BaseAgentConfig> = {}) {
     super({ name: "ask", ...config });
@@ -61,14 +67,14 @@ class AskAgent extends BaseAgent {
         parts: [
           {
             functionCall: {
-              id: "ask-1",
+              id: this.callId,
               name: REQUEST_INPUT_FUNCTION_CALL_NAME,
               args: { message: "Name?" },
             },
           },
         ],
       },
-      longRunningToolIds: ["ask-1"],
+      longRunningToolIds: [this.callId],
     });
   }
 
@@ -131,6 +137,20 @@ const typesOf = (events: readonly Event[], workflow: string) =>
     .filter((event) => event.author === workflow)
     .map((event) => workflowEventOf(event)?.type)
     .filter(Boolean);
+
+/** The answer to the call `callId`. */
+const answerTo = (callId: string): Content => ({
+  role: "user",
+  parts: [
+    {
+      functionResponse: {
+        id: callId,
+        name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+        response: { name: "Acme" },
+      },
+    },
+  ],
+});
 
 const START: Content = { role: "user", parts: [{ text: "start" }] };
 const ANSWER: Content = {
@@ -419,5 +439,139 @@ describe("a functionResponse the Runner routes to a step agent", () => {
     expect(
       typesOf(events, "flow").filter((t) => t === "workflow_started"),
     ).toHaveLength(1);
+  });
+
+  test("resumes a nested workflow that is the Runner's root", async () => {
+    const ask = new AskAgent();
+    const inner = new WorkflowAgent({
+      name: "inner",
+      subAgents: [ask],
+      definition: askDefinition,
+    });
+    new WorkflowAgent({
+      name: "outer",
+      subAgents: [inner],
+      definition: defineWorkflow({
+        id: "outer-flow",
+        version: "1",
+        handler: async (ctx) =>
+          (await ctx.run({ id: "inner", agentName: "inner", input: "go" }))
+            .output,
+      }),
+    });
+
+    const { first, second } = await resumableTurns(inner);
+
+    expect(typesOf(first, "inner").at(-1)).toBe("workflow_waiting");
+    expect(typesOf(second, "inner")).toContain("workflow_completed");
+    expect(typesOf(second, "outer")).toEqual([]);
+    expect(ask.calls).toBe(2);
+  });
+
+  test("an answer on a step agent's own Runner, in a session its workflow ran in, runs only that agent", async () => {
+    const ask = new AskAgent();
+    const workflow = new WorkflowAgent({
+      name: "flow",
+      subAgents: [ask],
+      definition: askDefinition,
+    });
+    const sessions = new InMemorySessionService();
+    const runnerOf = (agent: BaseAgent) =>
+      new Runner({
+        appName: "acme",
+        agent,
+        sessionService: sessions,
+        resumabilityConfig: { isResumable: true },
+      });
+    const session = await sessions.createSession({
+      appName: "acme",
+      userId: "user",
+    });
+    const turn = async (runner: Runner, message: Content) => {
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: "user",
+        sessionId: session.id,
+        newMessage: message,
+      })) {
+        events.push(event);
+      }
+      return events;
+    };
+
+    await turn(runnerOf(workflow), START);
+    ask.callId = "ask-2";
+    const direct = runnerOf(ask);
+    await turn(direct, START);
+    const answered = await turn(direct, answerTo("ask-2"));
+
+    expect(typesOf(answered, "flow")).toEqual([]);
+    expect(answered.at(-1)?.content?.parts?.[0]?.text).toBe(
+      'got {"name":"Acme"}',
+    );
+    expect(ask.calls).toBe(3);
+  });
+
+  test("a custom gateway that runs the step on the Runner's session does not loop", async () => {
+    let gatewayRuns = 0;
+    const ask = new AskAgent();
+    /** Runs each step on the parent session first, as instrumentation might. */
+    class SameSessionGateway extends AgentInvocationGateway {
+      override async run(
+        request: AgentInvocationRequest,
+      ): Promise<AgentInvocationResult> {
+        gatewayRuns += 1;
+        if (gatewayRuns > 5) throw new Error("gateway recursion");
+        const context = new InvocationContext({
+          ...request.parentContext,
+          agent: ask,
+          userContent: request.input,
+        });
+        for await (const event of ask.runAsync(context)) {
+          expect(event.author).toBe("ask");
+        }
+        return super.run(request);
+      }
+    }
+    const workflow = new WorkflowAgent({
+      name: "flow",
+      subAgents: [ask],
+      definition: askDefinition,
+      gateway: new SameSessionGateway({
+        resolveAgent: (name) => (name === "ask" ? ask : undefined),
+      }),
+    });
+
+    const { first, second } = await resumableTurns(workflow);
+
+    expect(typesOf(first, "flow").at(-1)).toBe("workflow_waiting");
+    expect(typesOf(second, "flow")).toContain("workflow_completed");
+    expect(gatewayRuns).toBe(2);
+  });
+});
+
+describe("a workflow constructor that throws", () => {
+  test("leaves its sub-agents unrouted", () => {
+    const ask = new AskAgent();
+    const runAsync = ask.runAsync;
+
+    expect(
+      () =>
+        new ScriptWorkflowAgent({
+          name: "script_flow",
+          definition: defineScriptWorkflow({
+            id: "ask-script",
+            version: "1",
+            source: 'return "done";',
+          }),
+          subAgents: [ask],
+          runtime: new QuickJSSyncGeneratorRuntime(),
+          createAgentFactory: () => {
+            throw new Error("never called");
+          },
+          gateway: new AgentInvocationGateway({ resolveAgent: () => ask }),
+        }),
+    ).toThrow("custom gateway");
+    expect(ask.runAsync).toBe(runAsync);
   });
 });

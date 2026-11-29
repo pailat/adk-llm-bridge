@@ -149,7 +149,6 @@ export class ScriptWorkflowAgent extends BaseAgent {
     this.#declaredAgents = new Map(
       subAgents.map((agent) => [agent.name, agent]),
     );
-    routeStepResumesToWorkflow(this);
     if (config.createAgentFactory && config.gateway) {
       throw new WorkflowError(
         "WORKFLOW_DEFINITION_INVALID",
@@ -158,6 +157,7 @@ export class ScriptWorkflowAgent extends BaseAgent {
     }
     this.#gateway = config.gateway;
     this.#createAgentFactory = config.createAgentFactory;
+    routeStepResumesToWorkflow(this);
   }
 
   protected async *runAsyncImpl(

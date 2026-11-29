@@ -5,7 +5,6 @@ import {
   type BaseLlmConnection,
   createEvent,
   createEventActions,
-  determineAgentForResumption,
   type Event,
   FunctionTool,
   InMemoryRunner,
@@ -19,7 +18,6 @@ import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   resetIdProvider,
   SequentialAgent,
-  type Session,
   setIdProvider,
 } from "@google/adk";
 import { type Content, FinishReason } from "@google/genai";
@@ -37,30 +35,81 @@ import type { ExternalAgentPermissionPolicy } from "../../src/agents/permissions
 import { CODEX_PROVIDER } from "../../src/agents/provider/schema.js";
 import { fromPartial } from "../helpers/partial.js";
 
+/** Makes a call unless the turn answers one; records each run in `runs`. */
+class ProbeCaller extends BaseAgent {
+  constructor(private readonly runs: string[]) {
+    super({ name: "probe_caller" });
+  }
+
+  protected async *runAsyncImpl(context: InvocationContext) {
+    this.runs.push(this.name);
+    if (context.userContent?.parts?.some((part) => part.functionResponse)) {
+      return;
+    }
+    yield createEvent({
+      invocationId: context.invocationId,
+      author: this.name,
+      content: {
+        role: "model",
+        parts: [
+          { functionCall: { id: "probe-call", name: "probe", args: {} } },
+        ],
+      },
+    });
+  }
+
+  protected async *runLiveImpl() {}
+}
+
+/** Delegates to its only sub-agent; records each of its own runs. */
+class ProbeRoot extends BaseAgent {
+  constructor(private readonly runs: string[]) {
+    super({ name: "probe_root", subAgents: [new ProbeCaller(runs)] });
+  }
+
+  protected async *runAsyncImpl(context: InvocationContext) {
+    this.runs.push(this.name);
+    const [caller] = this.subAgents;
+    if (caller) yield* caller.runAsync(context);
+  }
+
+  protected async *runLiveImpl() {}
+}
+
 /**
- * Whether the installed ADK routes a user's functionResponse to the agent that
- * made the call without a resumable app. `@google/adk` 2.5.0 does not; its
- * main branch does (the Runner's `determineAgentForResumption`).
+ * Whether the installed ADK's Runner routes a user's functionResponse to the
+ * sub-agent that made the call in an app that is not resumable. `@google/adk`
+ * 2.5.0 does not; its main branch does. Probed through a throwaway Runner, so
+ * the answer is what the Runner does, not what one exported helper returns.
  */
-function routesUserAnswerToCaller(root: BaseAgent, caller: string): boolean {
-  const call = createEvent({
-    author: caller,
-    content: {
-      role: "model",
-      parts: [{ functionCall: { id: "probe-call", name: "probe", args: {} } }],
-    },
+async function routesUserAnswerToCaller(): Promise<boolean> {
+  const runs: string[] = [];
+  const runner = new InMemoryRunner({
+    agent: new ProbeRoot(runs),
+    appName: "probe",
   });
-  const answer = createEvent({
-    author: "user",
-    content: {
-      role: "user",
-      parts: [
-        { functionResponse: { id: "probe-call", name: "probe", response: {} } },
-      ],
-    },
+  const session = await runner.sessionService.createSession({
+    appName: "probe",
+    userId: "u",
   });
-  const session = fromPartial<Session>({ events: [call, answer] });
-  return determineAgentForResumption(session, root).name === caller;
+  const turn = async (newMessage: Content) => {
+    for await (const _ of runner.runAsync({
+      userId: "u",
+      sessionId: session.id,
+      newMessage,
+    })) {
+      // Only which agent runs matters.
+    }
+  };
+  await turn({ role: "user", parts: [{ text: "probe" }] });
+  runs.length = 0;
+  await turn({
+    role: "user",
+    parts: [
+      { functionResponse: { id: "probe-call", name: "probe", response: {} } },
+    ],
+  });
+  return runs[0] === "probe_caller";
 }
 
 class CaptureDriver implements ExternalAgentDriver {
@@ -1646,7 +1695,7 @@ describe("ToolGateway sub-agent interrupts", () => {
       ],
     });
 
-    if (routesUserAnswerToCaller(coordinator, "deployer")) {
+    if (await routesUserAnswerToCaller()) {
       // The answer resumes the sub-agent that asked, as in a resumable app.
       expect(executed).toEqual([{ env: "prod" }]);
       expect(confirmationIds(second)).toEqual([]);

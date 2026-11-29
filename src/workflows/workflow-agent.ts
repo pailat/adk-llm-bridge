@@ -112,12 +112,12 @@ export class WorkflowAgent extends BaseAgent {
     this.#declaredAgents = new Map(
       subAgents.map((agent) => [agent.name, agent]),
     );
-    routeStepResumesToWorkflow(this);
     this.#gateway =
       config.gateway ??
       new AgentInvocationGateway({
         resolveAgent: (name) => this.#declaredAgents.get(name),
       });
+    routeStepResumesToWorkflow(this);
   }
 
   protected async *runAsyncImpl(
