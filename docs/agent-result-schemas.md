@@ -202,3 +202,51 @@ and also:
 `ok` is `false` when any refusal is `high`. Owned paths are compared exactly
 and case-sensitively, as allowed paths are; an owned path that is not
 canonical throws `TypeError`.
+
+## Post-run leak scan
+
+After an agent step and before its gate, `scanForLeaks` looks for the exact
+values of the run's secrets (the values of the host env allowlist the step
+received) in what the step left behind: its result and artifacts
+(`output`), its transcripts (`transcript`) and the files it changed
+(`file`, such as the `actual` list of `checkStepWrites`).
+
+```ts
+import { scanForLeaks } from "adk-llm-bridge/agents/results";
+
+const scan = scanForLeaks({
+  secrets: allowlist.map((name) => ({ name, value: hostEnv[name] ?? "" })),
+  sources: [
+    { kind: "output", path: "result.json", content: resultText },
+    { kind: "transcript", path: "session.jsonl", content: transcriptChunks },
+    ...changed.map((path) => ({
+      kind: "file" as const,
+      path,
+      content: readFileSync(join(root, path)),
+    })),
+  ],
+  baseline, // known pre-existing hits: { path, secret, line }
+});
+if (!scan.ok) stopBeforeGate(scan.findings);
+```
+
+Each value is searched as is, escaped inside a JSON string and
+percent-encoded, over the UTF-8 bytes of each source. One Aho-Corasick pass
+finds every value at once, so the time is linear in the bytes read, whatever
+the secrets; a source can be passed as chunks, and a value split across
+chunks is still found. Values shorter than `minSecretLength` (8) are not
+searched and are listed by name in `skippedSecrets`. The result holds paths,
+secret names, lines and counts, never a value.
+
+| Code | Severity | When |
+|------|----------|------|
+| `LEAK_SECRET_FOUND` | high | A value appears at a path, secret and line the baseline does not list |
+| `LEAK_SECRET_KNOWN` | low | The same, listed in the baseline (pre-existing, rotation pending) |
+| `LEAK_SCAN_INCOMPLETE` | high | A source was not read to its end: over `maxSourceBytes` (64 MiB), past `maxTotalBytes` (1 GiB), or its content threw |
+
+`ok` is `false` when a finding is `high` and `failClosed` is on (the
+default); with `failClosed: false` the findings are the same and `ok` is
+`true`. Findings past `maxFindings` (1,000) are dropped and
+`findingsTruncated` is set; `counts.found` and `counts.known` still count
+every occurrence. More than 256 secrets, a repeated name or a value over
+8 KiB throws `TypeError`.

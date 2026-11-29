@@ -30,6 +30,7 @@ Guides and references for `adk-llm-bridge`. The package overview is in the
 | [Choosing storage providers](storage-providers.md) | Checkpoint and event providers, URIs, custom schemes, event export and limits |
 | [Workflows and ADK's `Workflow`](workflow-adk-interop.md) | Using workflows with ADK agents, interrupts and delegation |
 | [Workflow run spec](workflow-run-spec.md) | Run specs for lanes jobs: validation, plan, error codes and JSON Schema (experimental, needs zod >= 4) |
+| [Host commands and run pins](host-commands.md) | Host command contracts (argv template, symbolic cwd, env names) and the per-run pins that refuse a changed command (experimental) |
 
 ## Upstream reports
 
