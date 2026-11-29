@@ -301,7 +301,9 @@ moves to 3.x. Dependabot ignores `@google/genai` majors for that reason.
 The non-blocking `genai-canary` CI job builds ADK `main` with
 `@google/genai` 3, installs both in the bridge without saving them, and
 writes to the job summary whether ADK builds, whether the bridge type
-checks, and which tests fail. Read that summary before moving the peer.
+checks, and which tests fail. The install step fails unless a 3.x
+`@google/genai` installed, and the tests run only after it succeeded, so the
+results are never from genai 2. Read that summary before moving the peer.
 
 ## Release Checklist
 

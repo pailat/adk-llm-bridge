@@ -240,10 +240,16 @@ jobs:
           if [ "$WHICH" = lowest ]; then
             spec=$(node -p 'process.argv[1].match(/>=\s*([^\s<]+)/)[1]' "$range")
           else
-            spec="$range"
+            # An exact version: a range could keep the locked one.
+            spec=$(npm view "@anthropic-ai/claude-agent-sdk@$range" version --json | node -p 'const v = [JSON.parse(require("fs").readFileSync(0, "utf8"))].flat(); const n = (s) => s.split(".").map(Number); v.sort((a, b) => { const [x, y] = [n(a), n(b)]; return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; }).at(-1)')
           fi
           bun add --dev --no-save "@anthropic-ai/claude-agent-sdk@$spec"
-          node -p '"Claude Agent SDK (" + process.argv[1] + " of " + process.argv[2] + "): " + require("./node_modules/@anthropic-ai/claude-agent-sdk/package.json").version' "$WHICH" "$range" | tee -a "$GITHUB_STEP_SUMMARY"
+          installed=$(node -p 'require("./node_modules/@anthropic-ai/claude-agent-sdk/package.json").version')
+          echo "Claude Agent SDK ($WHICH of $range): $installed" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$installed" != "$spec" ]; then
+            echo "expected $spec, installed $installed" >&2
+            exit 1
+          fi
       - run: bun run typecheck:all
       - run: bun test ${{ env.CLAUDE_SUITES }}
 
@@ -337,9 +343,18 @@ jobs:
       - run: bun install --frozen-lockfile
       # --no-save keeps package.json and bun.lock as committed.
       - name: Install the canary @google/adk and @google/genai 3 (not committed)
+        id: genai3
         run: |
           bun add --dev --no-save "@google/adk@file:$ADK_TARBALL" "@google/genai@^3"
-          echo "- @google/genai in the bridge: $(node -p 'require("./node_modules/@google/genai/package.json").version')" >> "$GITHUB_STEP_SUMMARY"
+          version=$(node -p 'require("./node_modules/@google/genai/package.json").version')
+          echo "- @google/genai in the bridge: $version" >> "$GITHUB_STEP_SUMMARY"
+          case "$version" in
+            3.*) ;;
+            *)
+              echo "- Install: **@google/genai 3 did not install**; no results below" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
       - name: Type check against @google/genai 3
         run: |
           set -o pipefail
@@ -354,9 +369,10 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-      # Runs even when the type check failed, so one run shows both.
+      # Runs even when the type check failed, so one run shows both, but only
+      # when genai 3 is installed: otherwise the tests would run on genai 2.
       - name: Tests against @google/genai 3
-        if: ${{ !cancelled() && env.ADK_TARBALL != '' }}
+        if: ${{ !cancelled() && steps.genai3.outcome == 'success' }}
         run: |
           set -o pipefail
           if bun test 2>&1 | tee "$RUNNER_TEMP/test.log"; then
