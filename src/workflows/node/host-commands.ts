@@ -196,16 +196,18 @@ export interface HostCommandProgram {
 }
 
 /**
- * A command as the host has it now: its contract and, optionally, its
- * program record.
+ * A command as the host has it now: its contract and its program record.
  *
  * @experimental
  */
 export interface HostCommandEntry {
   /** The contract. */
   readonly contract: HostCommandContract;
-  /** The program record; pin it to refuse a replaced binary. */
-  readonly program?: HostCommandProgram;
+  /**
+   * The program record. Required: each call hashes the file it spawns
+   * against it, so a replaced binary is refused.
+   */
+  readonly program: HostCommandProgram;
 }
 
 /**
@@ -220,8 +222,8 @@ export interface HostCommandPin {
   readonly version: string;
   /** {@link hostCommandDigest} of the contract. */
   readonly digest: string;
-  /** The program record, when the host gave one. */
-  readonly program?: HostCommandProgram;
+  /** The program record. */
+  readonly program: HostCommandProgram;
 }
 
 /**
@@ -268,10 +270,14 @@ export interface HostCommandDirs {
  * @experimental
  */
 export interface ResolveHostCommandInput {
-  /** The contract as the host has it now. */
-  readonly contract: HostCommandContract;
-  /** The program record as the host has it now. */
-  readonly program?: HostCommandProgram;
+  /** The id of the command to run. */
+  readonly commandId: string;
+  /**
+   * Every command the host has now, with its program record. Every pin of
+   * the run is checked against them on each call, as
+   * {@link checkHostCommandPins} does.
+   */
+  readonly entries: readonly HostCommandEntry[];
   /**
    * The absolute path the host resolved `argv[0]` to, such as after its own
    * `PATH` lookup: its base name must be a bare `argv[0]`, or it must equal
@@ -409,16 +415,16 @@ export function hostCommandDigest(contract: HostCommandContract): string {
  * Pins the host commands a run may use, when it starts.
  *
  * @remarks
- * Records, per command, its id, contract version and digest, and the
- * program record when given. Store the result with the run and pass it
- * back to {@link checkHostCommandPins} when a worker claims the run and to
+ * Records, per command, its id, contract version and digest, and its
+ * program record. Store the result with the run and pass it back to
+ * {@link checkHostCommandPins} when a worker claims the run and to
  * {@link resolveHostCommand} on each call: a command that changed since is
  * refused. The result is plain JSON.
  *
  * @param entries - The commands, with their program records.
  * @returns The pins, sorted by id.
- * @throws TypeError when a contract or a program record is not valid, or
- * two entries share an id.
+ * @throws TypeError when a contract or a program record is not valid or
+ * missing, or two entries share an id.
  *
  * @experimental
  */
@@ -446,7 +452,8 @@ export function pinHostCommands(
  * Each pinned command must still exist with the same contract version,
  * digest and program record. Commands the host has but the run did not pin
  * are ignored here; {@link resolveHostCommand} refuses them. A contract that
- * is no longer valid is a `HOST_COMMAND_PIN_CHANGED`.
+ * is no longer valid is a `HOST_COMMAND_PIN_CHANGED`. Call it to refuse a
+ * claim early; {@link resolveHostCommand} runs the same check on each call.
  *
  * @param pins - The pins stored with the run, as read back.
  * @param entries - The host's commands now.
@@ -462,26 +469,7 @@ export function checkHostCommandPins(
   if (parsed === undefined) {
     return { ok: false, issues: [pinsInvalid()] };
   }
-  const byId = new Map<string, HostCommandEntry>();
-  for (const entry of entries) {
-    if (isRecord(entry.contract) && typeof entry.contract.id === "string") {
-      byId.set(entry.contract.id, entry);
-    }
-  }
-  const issues: HostCommandIssue[] = [];
-  for (const pin of parsed.commands) {
-    const entry = byId.get(pin.id);
-    if (entry === undefined) {
-      issues.push({
-        code: "HOST_COMMAND_REMOVED",
-        commandId: pin.id,
-        path: "",
-        message: `the run pinned ${pin.id}, which the host no longer has`,
-      });
-      continue;
-    }
-    issues.push(...pinDrift(pin, entry));
-  }
+  const issues = pinsDrift(parsed, entriesById(entries));
   return { ok: issues.length === 0, issues };
 }
 
@@ -490,8 +478,11 @@ export function checkHostCommandPins(
  * to spawn.
  *
  * @remarks
- * The command must be in the run's pins and unchanged since (version,
- * digest and program record). Each param is checked against its type:
+ * The command must be in the run's pins, and every pinned command must
+ * still be in `entries` unchanged since (version, digest and program
+ * record): the claim check of {@link checkHostCommandPins} runs on each
+ * call, so a run whose pins no longer hold, because a command was removed
+ * or changed, gets no command at all. Each param is checked against its type:
  * unknown params, missing required ones, wrong types, values outside the
  * enum, range or format, and strings with a leading `-` or a control
  * character are refused; defaults are filled. Each `{slot}` is replaced in
@@ -500,51 +491,48 @@ export function checkHostCommandPins(
  * the host env has, so a bare `argv[0]` is never spawned as is, since the
  * child would look it up on whatever `PATH` it gets: pass `programPath`,
  * which becomes `argv[0]` and whose digest is checked against the pinned
- * program record. An absolute `argv[0]` with a pinned program record is
- * hashed even without `programPath`. Without a program record only the
- * path is bound, not the file's bytes. A param set to `undefined` is
- * absent. No issue message holds a param value or an unknown param name.
+ * program record. An absolute `argv[0]` is hashed even without
+ * `programPath`. Every pin has a program record, so the file spawned is
+ * always hashed. A param set to `undefined` is absent. No issue message
+ * holds a param value or an unknown param name.
  *
  * The file is hashed here and run later by the host, so a file replaced in
  * between runs unchecked: keep the program where the agent cannot write,
  * and spawn right after this returns.
  *
- * @param input - The contract, the run's pins, the params, the run's
- * directories and the host env.
+ * @param input - The command id, the host's commands, the run's pins, the
+ * params, the run's directories and the host env.
  * @returns The command to spawn, or the issues.
- * @throws TypeError when the contract is not valid. That is the host's
- * error.
  *
  * @experimental
  */
 export function resolveHostCommand(
   input: ResolveHostCommandInput,
 ): ResolveHostCommandResult {
-  const { contract } = input;
-  assertValid(contract);
+  const { commandId } = input;
   const parsed = parsePins(input.pins);
   if (parsed === undefined) {
-    return { ok: false, issues: [pinsInvalid(contract.id)] };
+    return { ok: false, issues: [pinsInvalid(commandId)] };
   }
-  const pin = parsed.commands.find((candidate) => candidate.id === contract.id);
+  const pin = parsed.commands.find((candidate) => candidate.id === commandId);
   if (pin === undefined) {
     return {
       ok: false,
       issues: [
         {
           code: "HOST_COMMAND_UNPINNED",
-          commandId: contract.id,
+          commandId,
           path: "",
-          message: `the run did not pin ${contract.id}`,
+          message: `the run did not pin ${commandId}`,
         },
       ],
     };
   }
-  const drift = pinDrift(pin, {
-    contract,
-    ...(input.program === undefined ? {} : { program: input.program }),
-  });
+  const byId = entriesById(input.entries);
+  const drift = pinsDrift(parsed, byId);
   if (drift.length > 0) return { ok: false, issues: drift };
+  // The pin held, so the entry exists and its contract is the valid one pinned.
+  const contract = (byId.get(commandId) as HostCommandEntry).contract;
 
   const issues: HostCommandIssue[] = [];
   const declared = contract.params ?? {};
@@ -986,24 +974,52 @@ function programProblem(program: unknown): boolean {
 
 function pinOf(entry: HostCommandEntry): HostCommandPin {
   const digest = hostCommandDigest(entry.contract);
-  if (entry.program !== undefined && programProblem(entry.program)) {
+  // Without a record the file spawned would never be hashed.
+  if (programProblem(entry.program)) {
     throw new TypeError(
-      `pinHostCommands: the program record of ${entry.contract.id} is not valid`,
+      `pinHostCommands: the program record of ${entry.contract.id} is missing or not valid`,
     );
   }
   return {
     id: entry.contract.id,
     version: entry.contract.version,
     digest,
-    ...(entry.program === undefined
-      ? {}
-      : {
-          program: {
-            version: entry.program.version,
-            digest: entry.program.digest,
-          },
-        }),
+    program: { version: entry.program.version, digest: entry.program.digest },
   };
+}
+
+function entriesById(
+  entries: readonly HostCommandEntry[],
+): Map<string, HostCommandEntry> {
+  const byId = new Map<string, HostCommandEntry>();
+  for (const entry of entries) {
+    if (isRecord(entry.contract) && typeof entry.contract.id === "string") {
+      byId.set(entry.contract.id, entry);
+    }
+  }
+  return byId;
+}
+
+/** Every pin checked against the host's commands now, in pin order. */
+function pinsDrift(
+  pins: HostCommandPins,
+  byId: ReadonlyMap<string, HostCommandEntry>,
+): HostCommandIssue[] {
+  const issues: HostCommandIssue[] = [];
+  for (const pin of pins.commands) {
+    const entry = byId.get(pin.id);
+    if (entry === undefined) {
+      issues.push({
+        code: "HOST_COMMAND_REMOVED",
+        commandId: pin.id,
+        path: "",
+        message: `the run pinned ${pin.id}, which the host no longer has`,
+      });
+      continue;
+    }
+    issues.push(...pinDrift(pin, entry));
+  }
+  return issues;
 }
 
 function parsePins(value: unknown): HostCommandPins | undefined {
@@ -1025,7 +1041,7 @@ function parsePins(value: unknown): HostCommandPins | undefined {
       !VERSION_PATTERN.test(pin.version) ||
       typeof pin.digest !== "string" ||
       !DIGEST_PATTERN.test(pin.digest) ||
-      (pin.program !== undefined && programProblem(pin.program))
+      programProblem(pin.program)
     ) {
       return undefined;
     }
@@ -1069,13 +1085,12 @@ function pinDrift(
       `the contract of ${pin.id} changed since the run pinned it`,
     );
   }
-  const program = entry.program;
+  // A host value read back as untyped JSON may lack its record.
+  const program: unknown = entry.program;
   const same =
-    program === undefined
-      ? pin.program === undefined
-      : pin.program !== undefined &&
-        program.version === pin.program.version &&
-        program.digest === pin.program.digest;
+    isRecord(program) &&
+    program.version === pin.program.version &&
+    program.digest === pin.program.digest;
   if (!same) {
     issue(
       "HOST_COMMAND_PROGRAM_CHANGED",
@@ -1088,8 +1103,8 @@ function pinDrift(
 /**
  * The program to spawn: the host's resolved path when given, checked
  * against `argv[0]`; otherwise an absolute `argv[0]` itself. A bare
- * `argv[0]` needs the resolved path. When the run pinned a program record,
- * the file at that path is hashed against its digest.
+ * `argv[0]` needs the resolved path. The file at that path is always hashed
+ * against the pinned program digest.
  */
 function programOf(
   contract: HostCommandContract,
@@ -1131,21 +1146,19 @@ function programOf(
     }
     path = programPath;
   }
-  if (pin.program !== undefined) {
-    let digest: string;
-    try {
-      digest = hostProgramDigest(path);
-    } catch {
-      return unresolved(`the program of ${contract.id} cannot be read`);
-    }
-    if (digest !== pin.program.digest) {
-      return {
-        code: "HOST_COMMAND_PROGRAM_CHANGED",
-        commandId: contract.id,
-        path: "programPath",
-        message: `the program file of ${contract.id} changed since the run pinned it`,
-      };
-    }
+  let digest: string;
+  try {
+    digest = hostProgramDigest(path);
+  } catch {
+    return unresolved(`the program of ${contract.id} cannot be read`);
+  }
+  if (digest !== pin.program.digest) {
+    return {
+      code: "HOST_COMMAND_PROGRAM_CHANGED",
+      commandId: contract.id,
+      path: "programPath",
+      message: `the program file of ${contract.id} changed since the run pinned it`,
+    };
   }
   return path;
 }

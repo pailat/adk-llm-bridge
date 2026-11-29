@@ -23,14 +23,18 @@
   (an argv template with typed `{param}` slots, a symbolic cwd and env
   names only; no shell string, no free string param, no regex),
   `pinHostCommands` records per run each command's id, version, contract
-  digest (`hostCommandDigest`) and program version and digest
-  (`hostProgramDigest`, size-bounded), `checkHostCommandPins` refuses at
-  claim a command that changed or was removed, and `resolveHostCommand`
-  refuses an unpinned or changed command and bad params (a leading `-`, a
-  control character, outside the enum, range or format; unknown ones are
-  counted, not named) and returns the argv, cwd and the exact env to spawn
-  with. A bare `argv[0]` needs `programPath`, the absolute path the host
-  resolved it to, which becomes `argv[0]` and whose digest is checked
-  against a pinned program record; an absolute pinned `argv[0]` is hashed
-  without it. The run's directory for the cwd must be absolute. Codes are
-  in `HOST_COMMAND_ISSUE_CODES`. See [host commands](docs/host-commands.md).
+  digest (`hostCommandDigest`) and its required program version and
+  digest (`hostProgramDigest`, size-bounded), `checkHostCommandPins`
+  refuses a command that changed or was removed (a host may call it at
+  claim), and `resolveHostCommand`, the call the host makes before each
+  spawn, runs that same check over every pin of the run, then refuses an
+  unpinned command and bad params (a leading `-`, a control character,
+  outside the enum, range or format; unknown ones are counted, not named)
+  and returns the argv, cwd and the exact env to spawn with. A bare
+  `argv[0]` needs `programPath`, the absolute path the host resolved it
+  to, which becomes `argv[0]`; the file spawned, at `programPath` or an
+  absolute `argv[0]`, is hashed against the pinned digest on every call.
+  It is hashed before the host spawns it, so keep programs where the agent
+  cannot write and spawn right away. The run's directory for the cwd must
+  be absolute. Codes are in `HOST_COMMAND_ISSUE_CODES`. See
+  [host commands](docs/host-commands.md).
