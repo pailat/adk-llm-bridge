@@ -150,7 +150,7 @@ const CLAUDE_CLI_PINNED_FLAGS: PinnedFlags = {
 export const CLAUDE_CLI_PINNED_FLAGS_REVIEW = Object.freeze({
   reviewedCliVersion: "2.1.332",
   sdkPackage: "@anthropic-ai/claude-agent-sdk",
-  sdkPeerRange: ">=0.3.332 <0.4",
+  sdkPeerRange: ">=0.3.319 <0.4",
   reviewedSdkVersion: "0.3.332",
   reviewedBundledCliVersion: "2.1.332",
 });

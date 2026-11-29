@@ -286,9 +286,14 @@ the combination. It bumps the devDependencies; the peer ranges in
   [docs/upstream/codex-sdk-stdin-epipe.md](docs/upstream/codex-sdk-stdin-epipe.md).
 
 The `claude-sdk-range` CI job runs the Claude suite on the lowest version the
-Claude Agent SDK peer range accepts and on the latest one inside it. Raise
-the floor (the peer range, `sdkPeerRange` and the reviewed versions in
-`claude-cli.ts`) only to a version that passes the whole suite.
+Claude Agent SDK peer range accepts (0.3.319) and on the latest one inside
+it. The development pin follows the latest release; the floor stays. Raising
+a peer floor is a breaking change, so it waits for a minor release:
+`tests/tooling/peer-floors.test.ts` fails on a 0.7.x version whose peer
+ranges no longer accept the floors 0.7.x published, or whose unreleased
+fragments have a `Breaking` section. Raise the floor (the peer range and
+`sdkPeerRange` in `claude-cli.ts`) only to a version that passes the whole
+suite.
 
 ### `@google/genai` stays on 2.x
 

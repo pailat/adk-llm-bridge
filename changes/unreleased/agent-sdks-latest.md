@@ -1,14 +1,10 @@
-### Breaking
-
-- **`@anthropic-ai/claude-agent-sdk` 0.3.332 or later**: the optional peer
-  moves from `>=0.3.319 <0.4` to `>=0.3.332 <0.4` (Claude Code 2.1.332), the
-  latest 0.3.x the Claude suite passes on. On 0.3.319 to 0.3.331, upgrade it
-  to 0.3.332 or later, or your package manager reports a peer conflict. CI
-  runs the Claude suite on the lowest and the latest version of the range.
-
 ### Changed
 
 - **Agent SDKs at their latest versions**: the optional peer
+  `@anthropic-ai/claude-agent-sdk` stays `>=0.3.319 <0.4`, so 0.3.319 and
+  later keep installing; the development pin moves to 0.3.332 (Claude Code
+  2.1.332), and CI now runs the Claude suite on 0.3.319, the floor of the
+  range, and on the latest 0.3.x inside it. The optional peer
   `@openai/codex-sdk` is now exactly `0.167.2 || 0.172.0` (it was
   `0.167.2`), and the development pin is `0.172.0`, which bundles
   `@openai/codex` 0.172.0. 0.172.0 still writes the prompt to codex's stdin
