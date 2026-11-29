@@ -244,6 +244,25 @@ describe("output settings on every step", () => {
     ]);
   });
 
+  test("a successful step whose endpoint reports no usage still records its settings", async () => {
+    const result = await runStep(
+      writer(
+        {
+          content: { role: "model", parts: [{ text: "Acme report" }] },
+          finishReason: "STOP" as never,
+        },
+        { maxOutputTokens: 8_000, thinkingConfig: { thinkingBudget: 1_024 } },
+      ),
+    );
+    expect(result.completed[0]?.result.outputSettings).toEqual([
+      {
+        author: "writer",
+        maxOutputTokens: 8_000,
+        reasoning: { thinkingBudget: 1_024 },
+      },
+    ]);
+  });
+
   test("an unset cap and a thinkingConfig are recorded as configured", async () => {
     const result = await runStep(
       writer(pilotGatewayResponse("stop"), {

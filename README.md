@@ -322,7 +322,11 @@ earlier turns; see [Prompt caching](./docs/prompt-caching.md)); set
 
 `maxOutputTokens` caps reasoning plus visible output on OpenAI-compatible
 providers (sent as `max_completion_tokens` to reasoning models) and on
-Anthropic (`max_tokens`, which `thinking.budget_tokens` must stay under).
+Anthropic (`max_tokens`). Anthropic requires `max_tokens` above
+`thinking.budget_tokens`, so the bridge raises `max_tokens` to
+`budget_tokens + 1` when the cap is not above the budget, and it sends a
+budget of at least 1,024 (no budget, or a positive one below 1,024, becomes
+1,024).
 AI Gateway reasoning models reason by default when the request sets no
 reasoning, and the gateway publishes no default effort, so a step can spend
 its whole cap on reasoning and stop with `MAX_TOKENS` and little or no text.
@@ -345,6 +349,12 @@ Every completed workflow step records what its agents were configured with
 in `outputSettings` (`maxOutputTokens` and `reasoning`, each
 `"provider-default"` when unset), and a `WORKFLOW_STEP_INCOMPLETE` failure
 carries the same `maxOutputTokens` and `reasoning` keys in its details.
+These are the configured values, not always the sent ones: besides the
+Anthropic adjustments above, a `thinkingConfig` without a `thinkingBudget`
+(even `{}`) sends effort `"medium"` on AI Gateway and OpenRouter, and on
+OpenAI and xAI reasoning models. With `maxOutputTokens: 2000` and
+`thinkingBudget: 4096` on Anthropic, the step records 2000 and the bridge
+sends `max_tokens: 4097`.
 
 ### Telemetry
 

@@ -6,6 +6,7 @@ import {
   createEventActions,
   type Event,
   getFunctionCalls,
+  getFunctionResponses,
   getPendingUserInputRequests,
   InvocationContext,
   isBaseAgent,
@@ -219,6 +220,16 @@ export interface AgentInvocationIncomplete {
  * nothing; AI Gateway and OpenRouter get a `reasoning` object (`effort` or
  * `max_tokens`, `enabled: false` for a budget of 0 or less); Anthropic gets
  * `thinking.budget_tokens`.
+ *
+ * These are the configured values; what the bridge sends can differ:
+ * - Without a `thinkingBudget`, AI Gateway and OpenRouter (and OpenAI and
+ *   xAI reasoning models) get effort `"medium"`, so `thinkingConfig: {}`
+ *   turns reasoning on at medium effort.
+ * - Anthropic sends a budget of at least 1,024: no budget, or a positive one
+ *   below 1,024, becomes 1,024 (a budget of 0 or less sends no thinking).
+ * - Anthropic raises `max_tokens` to `budget_tokens + 1` when the cap is not
+ *   above the budget, so the sent cap can exceed the recorded
+ *   `maxOutputTokens`.
  */
 export interface AgentInvocationThinkingSettings {
   /** `thinkingConfig.thinkingBudget`. */
@@ -245,7 +256,10 @@ export type AgentInvocationReasoningSetting =
  *
  * @remarks
  * These are the agent's configured values, not proof of what was sent:
- * callbacks can change the request. Reasoning tokens count against
+ * callbacks can change the request, and the bridge adjusts some values per
+ * provider (see {@link AgentInvocationThinkingSettings}). For example, on
+ * Anthropic `maxOutputTokens: 2000` with `thinkingBudget: 4096` is recorded
+ * as 2000 but sent as `max_tokens: 4097`. Reasoning tokens count against
  * `maxOutputTokens` on OpenAI-compatible providers (AI Gateway included) and
  * on Anthropic, so a reasoning model can spend the whole cap before it writes
  * any text.
@@ -305,8 +319,8 @@ export interface AgentInvocationResult {
    */
   models?: AgentInvocationModels;
   /**
-   * The output cap and reasoning of each `LlmAgent` that reported model usage
-   * in the run, once per agent name, in first-seen order; see
+   * The output cap and reasoning of each `LlmAgent` that sent a model
+   * response in the run (with or without usage), once per agent name, in first-seen order; see
    * {@link AgentInvocationOutputSettings}. A name that no `LlmAgent`, or more
    * than one, has in the agent tree is left out. Absent when no entry is left.
    */
@@ -939,8 +953,10 @@ function incompleteResponse(
 
 /**
  * Adds the output settings of a non-partial event's author the first time
- * that author reports usage. An author no `LlmAgent`, or more than one, is
- * named after in the tree of `root` is skipped: its settings are not known.
+ * that author sends a model response (see {@link isModelResponse}), so an
+ * endpoint that omits usage is still covered. An author no `LlmAgent`, or
+ * more than one, is named after in the tree of `root` is skipped: its
+ * settings are not known.
  */
 function countOutputSettings(
   tally: RunTally,
@@ -948,7 +964,12 @@ function countOutputSettings(
   root: BaseAgent,
 ): void {
   const { author } = event;
-  if (!event.usageMetadata || !author || tally.settingsAuthors.has(author)) {
+  if (
+    !author ||
+    author === "user" ||
+    tally.settingsAuthors.has(author) ||
+    !isModelResponse(event)
+  ) {
     return;
   }
   tally.settingsAuthors.add(author);
@@ -963,6 +984,19 @@ function countOutputSettings(
         : "provider-default",
     reasoning: reasoningSetting(owners[0]),
   });
+}
+
+/**
+ * Whether an event is a model response: it has usage, a finish reason or
+ * content, and no function responses (tool results are not model output).
+ */
+function isModelResponse(event: Event): boolean {
+  if (getFunctionResponses(event).length > 0) return false;
+  return (
+    event.usageMetadata !== undefined ||
+    typeof event.finishReason === "string" ||
+    (event.content?.parts?.length ?? 0) > 0
+  );
 }
 
 /**

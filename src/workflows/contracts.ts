@@ -215,8 +215,10 @@ export interface WorkflowStepResult {
   models?: WorkflowStepModels;
   /**
    * The configured `maxOutputTokens` and reasoning of each `LlmAgent` that
-   * made model calls in the successful attempt, once per agent, in first-seen
-   * order (`AgentInvocationOutputSettings`). A capped step's
+   * sent a model response in the successful attempt (with or without usage),
+   * once per agent, in first-seen order (`AgentInvocationOutputSettings`).
+   * These are configured values; the bridge can send others (see
+   * `AgentInvocationThinkingSettings`). A capped step's
    * `WORKFLOW_STEP_INCOMPLETE` details carry the same `maxOutputTokens` and
    * `reasoning` keys. Absent when no such agent ran (an `ExternalAgent` or
    * custom agent step) and in checkpoints saved before it existed. When

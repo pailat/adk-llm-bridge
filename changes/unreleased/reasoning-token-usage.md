@@ -14,9 +14,13 @@
   keep their meaning, and their TSDoc now says exactly what each counts.
 - **`WorkflowStepResult.outputSettings`** and
   **`AgentInvocationResult.outputSettings`** record, for each `LlmAgent` that
-  made model calls, its configured `maxOutputTokens` and reasoning
-  (`thinkingConfig`, or `"provider-default"` for either when unset), on
-  successful steps too. `WORKFLOW_STEP_INCOMPLETE` details and
+  sent a model response (even one without usage), its configured
+  `maxOutputTokens` and reasoning (`thinkingConfig`, or `"provider-default"`
+  for either when unset), on successful steps too. They are the configured
+  values, not always the sent ones: Anthropic raises `max_tokens` above the
+  thinking budget and sends a budget of at least 1,024, and a `thinkingConfig`
+  without a budget sends effort `"medium"` on AI Gateway, OpenRouter and
+  OpenAI or xAI reasoning models. `WORKFLOW_STEP_INCOMPLETE` details and
   `AgentInvocationIncomplete` gain the same `reasoning` key next to
   `maxOutputTokens`. New types `AgentInvocationOutputSettings`,
   `AgentInvocationReasoningSetting` and `AgentInvocationThinkingSettings`.
