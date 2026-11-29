@@ -449,6 +449,45 @@ describe("reasoning passthrough", () => {
     });
   });
 
+  it("keeps completion_tokens whole when the total shows reasoning outside it (xAI shape)", () => {
+    // xAI-style usage: total = prompt + completion + reasoning, so the
+    // reasoning tokens are not inside completion_tokens.
+    const response = createCompletion({
+      usage: {
+        prompt_tokens: 30,
+        completion_tokens: 9,
+        total_tokens: 279,
+        completion_tokens_details: { reasoning_tokens: 240 },
+      },
+    } as Partial<ChatCompletion>);
+
+    const usage = convertResponse(response).usageMetadata;
+    expect(usage).toEqual({
+      promptTokenCount: 30,
+      candidatesTokenCount: 9,
+      totalTokenCount: 279,
+      thoughtsTokenCount: 240,
+    });
+    // Billed output = candidates + thoughts, on this shape too.
+    expect(
+      (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0),
+    ).toBe(249);
+  });
+
+  it("subtracts reasoning when the total does not show it outside completion_tokens", () => {
+    // No total: the OpenAI meaning (reasoning inside completion) is assumed.
+    const response = createCompletion({
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 50,
+        completion_tokens_details: { reasoning_tokens: 32 },
+      },
+    } as unknown as Partial<ChatCompletion>);
+    expect(convertResponse(response).usageMetadata?.candidatesTokenCount).toBe(
+      18,
+    );
+  });
+
   it("maps prompt_tokens_details.cached_tokens to cachedContentTokenCount", () => {
     const response = createCompletion({
       usage: {

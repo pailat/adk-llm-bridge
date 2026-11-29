@@ -19,6 +19,7 @@ function createMessage(overrides: {
     output_tokens: number;
     cache_read_input_tokens?: number | null;
     cache_creation_input_tokens?: number | null;
+    output_tokens_details?: Anthropic.OutputTokensDetails | null;
   };
   id?: string;
   stop_reason?: Anthropic.Message["stop_reason"];
@@ -46,13 +47,76 @@ function createMessage(overrides: {
       server_tool_use: null,
       service_tier: null,
       inference_geo: null,
-      output_tokens_details: null,
+      output_tokens_details: overrides.usage.output_tokens_details ?? null,
       speed: null,
     },
   };
 }
 
 describe("convertAnthropicResponse", () => {
+  describe("thinking tokens", () => {
+    it("splits a reported thinking_tokens out of output_tokens", () => {
+      const result = convertAnthropicResponse(
+        createMessage({
+          content: [{ type: "text", text: "Acme report", citations: null }],
+          usage: {
+            input_tokens: 100,
+            output_tokens: 12_000,
+            output_tokens_details: { thinking_tokens: 7_661 },
+          },
+        }),
+      );
+      expect(result.usageMetadata).toEqual({
+        promptTokenCount: 100,
+        candidatesTokenCount: 4_339,
+        thoughtsTokenCount: 7_661,
+        totalTokenCount: 12_100,
+      });
+    });
+
+    it("keeps a reported 0 and never makes candidates negative", () => {
+      const zero = convertAnthropicResponse(
+        createMessage({
+          content: [{ type: "text", text: "ok", citations: null }],
+          usage: {
+            input_tokens: 1,
+            output_tokens: 5,
+            output_tokens_details: { thinking_tokens: 0 },
+          },
+        }),
+      );
+      expect(zero.usageMetadata?.thoughtsTokenCount).toBe(0);
+      expect(zero.usageMetadata?.candidatesTokenCount).toBe(5);
+
+      const over = convertAnthropicResponse(
+        createMessage({
+          content: [{ type: "text", text: "ok", citations: null }],
+          usage: {
+            input_tokens: 1,
+            output_tokens: 5,
+            output_tokens_details: { thinking_tokens: 7 },
+          },
+        }),
+      );
+      expect(over.usageMetadata?.candidatesTokenCount).toBe(0);
+      expect(over.usageMetadata?.totalTokenCount).toBe(6);
+    });
+
+    it("keeps output_tokens whole when no split is reported", () => {
+      const result = convertAnthropicResponse(
+        createMessage({
+          content: [{ type: "text", text: "ok", citations: null }],
+          usage: { input_tokens: 1, output_tokens: 5 },
+        }),
+      );
+      expect(result.usageMetadata).toEqual({
+        promptTokenCount: 1,
+        candidatesTokenCount: 5,
+        totalTokenCount: 6,
+      });
+    });
+  });
+
   describe("text response handling", () => {
     it("converts text block to ADK response", () => {
       const message = createMessage({
@@ -404,6 +468,75 @@ describe("convertAnthropicStreamEvent", () => {
 
       expect(result.isComplete).toBe(false);
       expect(acc.outputTokens).toBe(50);
+    });
+  });
+
+  describe("thinking tokens", () => {
+    const delta = (
+      output: number,
+      details: Anthropic.OutputTokensDetails | null,
+    ): Anthropic.MessageStreamEvent => ({
+      type: "message_delta",
+      delta: {
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        container: null,
+        stop_details: null,
+      },
+      usage: {
+        output_tokens: output,
+        input_tokens: null,
+        cache_creation_input_tokens: null,
+        cache_read_input_tokens: null,
+        server_tool_use: null,
+        output_tokens_details: details,
+      },
+    });
+
+    it("splits a reported thinking_tokens out of the streamed output", () => {
+      const acc = createAnthropicStreamAccumulator();
+      acc.text = "Acme report";
+      acc.inputTokens = 100;
+      convertAnthropicStreamEvent(
+        delta(12_000, { thinking_tokens: 7_661 }),
+        acc,
+      );
+      const result = convertAnthropicStreamEvent({ type: "message_stop" }, acc);
+      expect(result.response?.usageMetadata).toEqual({
+        promptTokenCount: 100,
+        candidatesTokenCount: 4_339,
+        thoughtsTokenCount: 7_661,
+        totalTokenCount: 12_100,
+      });
+    });
+
+    it("keeps output_tokens whole when the stream reports no split", () => {
+      const acc = createAnthropicStreamAccumulator();
+      acc.text = "Acme report";
+      acc.inputTokens = 100;
+      convertAnthropicStreamEvent(delta(50, null), acc);
+      const result = convertAnthropicStreamEvent({ type: "message_stop" }, acc);
+      expect(result.response?.usageMetadata).toEqual({
+        promptTokenCount: 100,
+        candidatesTokenCount: 50,
+        totalTokenCount: 150,
+      });
+    });
+
+    it("does not carry a split into the next streamed message", () => {
+      const acc = createAnthropicStreamAccumulator();
+      acc.text = "a";
+      acc.inputTokens = 1;
+      convertAnthropicStreamEvent(delta(10, { thinking_tokens: 4 }), acc);
+      convertAnthropicStreamEvent({ type: "message_stop" }, acc);
+      acc.text = "b";
+      acc.inputTokens = 1;
+      convertAnthropicStreamEvent(delta(10, null), acc);
+      const result = convertAnthropicStreamEvent({ type: "message_stop" }, acc);
+      expect(
+        result.response?.usageMetadata?.thoughtsTokenCount,
+      ).toBeUndefined();
+      expect(result.response?.usageMetadata?.candidatesTokenCount).toBe(10);
     });
   });
 

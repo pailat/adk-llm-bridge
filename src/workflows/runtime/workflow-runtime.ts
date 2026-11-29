@@ -1972,6 +1972,17 @@ function stepResult(
           },
         }
       : {}),
+    ...(invocation.outputSettings
+      ? {
+          outputSettings: invocation.outputSettings.map((entry) => ({
+            ...entry,
+            reasoning:
+              typeof entry.reasoning === "string"
+                ? entry.reasoning
+                : { ...entry.reasoning },
+          })),
+        }
+      : {}),
     ...(invocation.finishReason
       ? { finishReason: invocation.finishReason }
       : {}),
