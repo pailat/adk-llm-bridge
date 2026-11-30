@@ -6,6 +6,248 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-11-29
+
+### Added
+
+- **`scanForLeaks({ secrets, sources, baseline })`** (experimental) in
+  `adk-llm-bridge/agents/results` scans a run's outputs, transcripts and
+  changed files, after an agent step and before its gate, for the exact
+  values of its secrets: as is, JSON-escaped (as `JSON.stringify` writes
+  it, or with `\uXXXX` for non-ASCII and `\/` for `/`) and percent-encoded
+  (as `encodeURIComponent` or a form body with `+` writes it, upper- or
+  lowercase hex). One Aho-Corasick pass over the UTF-8 bytes, so the time
+  is linear in the input whatever the secrets; sources may be streamed as
+  synchronous chunks, per-source and total byte limits bound it, the
+  secrets' search forms are bounded at 4 MiB together, and at most
+  `maxFindings` hits are kept per source, so memory is bounded too.
+  Findings are typed (`LEAK_SCAN_FINDING_CODES`) and hold paths, secret
+  names, lines and counts, never a value: source paths are scanned too, a
+  value in one is a `LEAK_SECRET_IN_PATH` finding, and findings report the
+  path with each value replaced by `[NAME]`. A new hit, or a source not
+  read to its end, fails closed (`ok: false`) unless `failClosed: false`;
+  a baseline hit is `LEAK_SECRET_KNOWN` and does not gate. See
+  [post-run leak scan](docs/agent-result-schemas.md#post-run-leak-scan).
+- **Host-command contracts and run pins** (experimental) in
+  `adk-llm-bridge/workflows/node`: `validateHostCommand` checks a contract
+  (an argv template with typed `{param}` slots, a symbolic cwd and env
+  names only; no shell string, no free string param, no regex),
+  `pinHostCommands` records per run each command's id, version, contract
+  digest (`hostCommandDigest`) and its required program version and
+  digest (`hostProgramDigest`, size-bounded), `checkHostCommandPins`
+  refuses a command that changed or was removed (a host may call it at
+  claim), and `resolveHostCommand`, the call the host makes before each
+  spawn, runs that same check over every pin of the run, then refuses an
+  unpinned command and bad params (a leading `-`, a control character,
+  outside the enum, range or format; unknown ones are counted, not named)
+  and returns the argv, cwd and the exact env to spawn with. A bare
+  `argv[0]` needs `programPath`, the absolute path the host resolved it
+  to, which becomes `argv[0]`; the file spawned, at `programPath` or an
+  absolute `argv[0]`, is hashed against the pinned digest on every call.
+  It is hashed before the host spawns it, so keep programs where the agent
+  cannot write and spawn right away. The run's directory for the cwd must
+  be absolute. Codes are in `HOST_COMMAND_ISSUE_CODES`. See
+  [host commands](docs/host-commands.md).
+- **`checkStepWrites({ owns, claimed, actual })`** in
+  `adk-llm-bridge/agents/results` checks, after an agent step, the files the
+  host saw change against the paths the step owns (a lane's `allowedPaths`)
+  and against the files its result claims. It fails closed
+  (`ok: false`) on an empty diff, a changed or claimed file outside the
+  owned paths, and a path with a denied or 8.3 short-name segment, a `:` or
+  a symlink that lands outside the owned paths; a changed file the result
+  does not list, or a listed file that did not change, is a `medium`
+  refusal, a review finding. The codes are in `STEP_WRITE_REFUSAL_CODES`.
+  `createStepWriteRealPath(root)` in `adk-llm-bridge/workflows/node`
+  resolves the paths through their symlinks. See
+  [owned write scopes](docs/agent-result-schemas.md#owned-write-scopes).
+- **`WorkflowStepUsage.reasoningOutputTokens`** and
+  **`AgentInvocationUsage.reasoningOutputTokens`** sum the reasoning
+  (thinking) tokens the providers report (`thoughtsTokenCount`: OpenAI-compatible
+  `completion_tokens_details.reasoning_tokens`, Anthropic
+  `output_tokens_details.thinking_tokens`, Gemini `thoughtsTokenCount`).
+  `completionTokens` leaves them out on OpenAI-compatible providers and
+  Gemini (and on Anthropic when the response reports `thinking_tokens`; see
+  "Changed"), so a reasoning step looked cheaper than it was billed: an AI Gateway step that reported
+  4,339 completion tokens was billed 12,000 output tokens, 7,661 of them
+  reasoning. The billed output is now
+  `completionTokens + (reasoningOutputTokens ?? 0)`. The field is absent when
+  no call reported reasoning (an Anthropic response without `thinking_tokens`
+  keeps its thinking inside `completionTokens`) and in results saved before
+  it existed. Existing fields
+  keep their meaning, and their TSDoc now says exactly what each counts.
+- **`WorkflowStepResult.outputSettings`** and
+  **`AgentInvocationResult.outputSettings`** record, for each `LlmAgent` that
+  sent a model response (even one without usage), its configured
+  `maxOutputTokens` and reasoning (`thinkingConfig`, or `"provider-default"`
+  for either when unset), on successful steps too. With no agent cap and an
+  Anthropic model instance (the agent's own, or the one a sub-agent without a
+  `model` inherits from its parent), `maxOutputTokens` is the `max_tokens` that
+  instance sends (its `maxTokens`, the global `maxTokens`, or 4,096); an
+  Anthropic model name string still records `"provider-default"`. They are the configured
+  values, not always the sent ones: Anthropic raises `max_tokens` above the
+  thinking budget and sends a budget of at least 1,024, and a `thinkingConfig`
+  without a budget sends effort `"medium"` on AI Gateway, OpenRouter and
+  OpenAI or xAI reasoning models. `WORKFLOW_STEP_INCOMPLETE` details and
+  `AgentInvocationIncomplete` gain the same `reasoning` key next to
+  `maxOutputTokens`. New types `AgentInvocationOutputSettings`,
+  `AgentInvocationReasoningSetting` and `AgentInvocationThinkingSettings`.
+- **`AgentRunTokens.reasoning`** (`runExternalAgentOnce` usage): the
+  reasoning tokens of the run's model calls, when any reported them apart.
+- **`ExternalAgent`** spans set `gen_ai.provider.name` to the runtime's
+  provider id. They keep `gen_ai.system`, which the OpenTelemetry GenAI
+  conventions deprecate.
+- **`RunSpendLedger`** (`adk-llm-bridge/agents`) keeps one run's cumulative
+  spend against its budget, across resumed sessions and host restarts. Record
+  each agent run with `ledger.record(runSpendEntryOf(outcome))`: a
+  run-scoped cost is added as is, and a session total (a resumed Claude
+  session the driver had no baseline for) adds only what the session cost
+  since its last recorded session total, which the store keeps. With no
+  earlier session total, or one that went down, the whole total counts: the
+  ledger may count too much, never too little. Delegated sub-agents count
+  too: `runExternalAgentOnce` now reports `usage.delegated` (each
+  sub-agent run's cost, scope and session id) and `usage.costUnknown`
+  (the agent or a sub-agent ran without a usable cost, or a delegated
+  external sub-agent ended without a run report: it threw, was aborted or
+  timed out, or only reported an error; a delegation to a sequential,
+  parallel or loop agent expects a report from every external agent it
+  starts, so one it skipped also closes the budget), and the ledger adds
+  each delegated cost in its own scope or closes the budget; a delegated
+  run without a usable cost is listed in `usage.delegated` without
+  `costUsd`. A run that
+  `ClaudeAgentSdkDriver` refused with `CLAUDE_MAX_BUDGET_INVALID` before it
+  started counts as 0, the agent's own or a delegated sub-agent's, so
+  raising the limit reopens the budget. Start each agent run with
+  `await ledger.begin()`, which saves the run as open: when its record fails
+  to save, or the host dies during the run, the ledger opened after the
+  restart counts it as a run of unknown cost, so a lost record never
+  reopens the budget. Nothing is
+  reserved: Claude runs started in parallel each get the whole remaining
+  budget. The budget fails closed:
+  `RunSpendLedger.open` refuses a budget that is missing, `0`, negative or
+  not finite (`SPEND_BUDGET_INVALID`), a store that fails to load
+  (`SPEND_STORE_UNAVAILABLE`) and a malformed stored state
+  (`SPEND_STATE_INVALID`); `remainingUsd()` throws once the budget is spent
+  (`SPEND_BUDGET_EXHAUSTED`), once any agent run reported no usable cost, NaN
+  included (`SPEND_COST_UNKNOWN`), and after a failed save. Pass
+  `ledger.maxBudgetUsd()` as the `ClaudeAgentSdkDriver` `maxBudgetUsd`, so
+  each Claude run gets what is left and one that must not start ends with
+  `CLAUDE_MAX_BUDGET_INVALID`. `FileSystemRunSpendStore` keeps one JSON file
+  per run (written to a temporary file, synced, renamed, then the directory
+  synced);
+  `InMemoryRunSpendStore` keeps it in memory.
+- **`OwnerNotificationHook`** (`adk-llm-bridge/workflows`) tells a run's
+  owner when a step waits for them (`need`, from `step_waiting`, once per
+  question: once per call ids of an execution, however many nested
+  workflows forward it, and again only on a new attempt of the step that
+  asked), when the run settled (`settled`: `completed`
+  from `workflow_completed`; `cancelled` from an `error` event with code
+  `WORKFLOW_ABORTED`, else `failed`, never with the error message; a nested
+  workflow's end, which shares its parent's execution id, does not settle
+  the parent, also after a pause and resume) and when it stalled (`stalled`, from `checkStalled()`: no
+  event for `stallAfterMs`, at most one notice per `stallWindowMs` even
+  across a pause and resume or overlapping checks, never for a run paused
+  on `workflow_waiting` or one that ended or woke during the check). It is
+  off by default and
+  sends nothing without an `owner`. `createOwnerNotifier` builds the
+  notifier: `none`, `command` (no shell, the notice as JSON on stdin, an
+  environment of `PATH` only unless `env` is given, killed after
+  `timeoutMs`) or `webhook` (a JSON `POST` to an `https:` URL, or `http:` on
+  loopback, with no credentials in the URL and no redirects followed). A
+  notice holds ids, statuses and times only. The built-in notifiers throw
+  `OwnerNoticeDeliveryError` (`OWNER_NOTICE_UNDELIVERED`) for a notice not
+  delivered. A failed notice is returned
+  as `failed` and passed to `onError`, never thrown.
+
+### Changed
+
+- **Agent SDKs at their latest versions**: the optional peer
+  `@anthropic-ai/claude-agent-sdk` stays `>=0.3.319 <0.4`, so 0.3.319 and
+  later keep installing; the development pin moves to 0.3.332 (Claude Code
+  2.1.332), and CI now runs the Claude suite on 0.3.319, the floor of the
+  range, and on the latest 0.3.x inside it. The optional peer
+  `@openai/codex-sdk` is now exactly `0.167.2 || 0.172.0` (it was
+  `0.167.2`), and the development pin is `0.172.0`, which bundles
+  `@openai/codex` 0.172.0. 0.172.0 still writes the prompt to codex's stdin
+  with no `error` listener, so `CodexSdkDriver` keeps its contained exec; the
+  SDK's `dist/` is byte-identical to 0.167.2's, so the copy is unchanged and
+  the driver contains both versions. Install `@openai/codex-sdk@0.172.0`;
+  0.167.2 keeps working. Any other version is still refused with
+  `EXTERNAL_AGENT_DEPENDENCY_MISSING` unless `allowUncontainedCodexSdk` is
+  set, and `CODEX_SDK_INPUT_NOT_DELIVERED` stays the error for a prompt
+  codex did not read. `@google/genai` stays on 2.x (`>=2.29.1 <3`, development pin 2.32.0),
+  because `@google/adk` 2.5.0 and adk-js `main` depend on `^2`.
+- **More `args` refused by the CLI drivers**: the flags these releases add
+  that would widen a run are refused like the other policy flags (lifted only
+  by `allowPolicyOverrideArgs`). `CodexCliDriver` refuses `--remote` and
+  `--remote-auth-token-env` (codex-cli 0.172.0 runs the session on an
+  existing app server, under that server's sandbox and approvals).
+  `ClaudeCliDriver` refuses `--managed-settings-in-initialize` and
+  `--initialize-fields` (managed settings, settings or denied tools read from
+  an initialize request instead of the driver's flags) and
+  `--hold-repository-while-parked` (a parked checkout keeps its own MCP
+  servers, plugins, hooks and credential helpers). See
+  [Extra args](docs/external-agent-isolation.md#extra-args).
+- **One path fold for the run spec and the post-step check**: the run spec's
+  path rules and `checkStepWrites` fold names with the same function (NFKC,
+  hidden characters dropped, full case fold, trailing dots and spaces and
+  `:` stream suffixes ignored), so a name one refuses the other refuses too.
+  `validateRunSpec` now also reports `RUN_SPEC_PATH_OVERLAP` for lanes
+  whose allowed paths differ only in a compatibility form, such as
+  `src/ﬁles` and `src/files`; before, only canonical composition (NFC) was
+  folded for overlap.
+- **The run spec refuses a `:` in a path**: `validateRunSpec` now reports
+  `RUN_SPEC_PATH_INVALID` for an allowed path or `projectRoot` with a `:`
+  (an alternate data stream on Windows), as `checkStepWrites` refuses every
+  write below such a path. Before, `src/a:b` was accepted and
+  `src/api:stream` was only an overlap of `src/api`. A stream spelling of a
+  denied name, such as `.env::$DATA`, is still `RUN_SPEC_PATH_DENIED` too.
+- **Anthropic `usageMetadata`**: when the response reports
+  `usage.output_tokens_details.thinking_tokens` (streaming and not), it is
+  now `thoughtsTokenCount`, and `candidatesTokenCount` is
+  `output_tokens - thinking_tokens` (at least 0), the visible output, as on
+  the other providers. `totalTokenCount` stays prompt + `output_tokens`, and
+  candidates plus thoughts is still `output_tokens`. Responses without
+  `thinking_tokens` are unchanged (`candidatesTokenCount` is `output_tokens`).
+  The README, TSDoc and telemetry doc said Anthropic reports no split; they
+  now describe the field.
+- **`totalTokens`** of step and invocation usage: for a response that reports
+  no `totalTokenCount`, it was prompt + completion and is now prompt +
+  completion + reasoning, matching what providers that report a total count.
+  Responses with a `totalTokenCount` are unchanged.
+
+### Fixed
+
+- **A dangling symlink with `..` no longer resolves beside the link**: the
+  permission guard's path resolution (and so `createStepWriteRealPath`)
+  expanded a dangling link's target lexically, so `link -> hop/../x`, with
+  `hop` pointing outside, resolved next to `hop` instead of outside. A `..`
+  inside a symlink's target is now resolved after the links before it, as
+  the kernel does, and an entry that cannot be read fails closed. A `..` in
+  the requested path itself is still collapsed first, as file tools do.
+- **`AgentRunTokens.output`** of `runExternalAgentOnce` now includes the
+  reasoning tokens (`completionTokens + reasoningOutputTokens`), as its
+  "tokens the model generated" says, so `total` is again `input + output`.
+  It used to leave out the reasoning of OpenAI-compatible and Gemini calls,
+  and with the Anthropic split above it would have dropped Anthropic
+  thinking too.
+- **`candidatesTokenCount`** on OpenAI-compatible responses whose
+  `total_tokens` is prompt + completion + reasoning (xAI reports reasoning
+  outside `completion_tokens`): the bridge subtracted the reasoning from
+  `completion_tokens` anyway, so 9 completion and 240 reasoning tokens became
+  0 candidates, and the billed output came out as 240 instead of 249. It now
+  keeps `completion_tokens` whole for that shape. Usage where the total is
+  prompt + completion (OpenAI) is unchanged.
+
+### Docs
+
+- The README section "Usage and cache tokens" said `candidatesTokenCount`
+  includes the reasoning tokens on OpenAI-compatible providers. It does not
+  (since 0.7.0 it is `completion_tokens - reasoning_tokens`): add
+  `thoughtsTokenCount` to it for the billed output. A new section "Output cap
+  and reasoning" explains that AI Gateway reasoning models reason by default,
+  that `maxOutputTokens` caps reasoning plus visible output, and how to set
+  both per step.
+
 ## [0.7.3] - 2026-11-29
 
 ### Fixed
@@ -2732,6 +2974,7 @@ upgrade from 0.5.3.
 - `scripts/build.ts` and `scripts/fix-declaration-imports.mjs` (superseded by
   `bunup`, which emits correct ESM import specifiers).
 
+[0.7.4]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.4
 [0.7.3]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.3
 [0.7.2]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.2
 [0.7.1]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.1

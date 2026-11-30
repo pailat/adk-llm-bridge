@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { FRAGMENT_DIR } from "../../scripts/changelog.js";
+import { readFragments } from "../../scripts/changelog.js";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const manifest = JSON.parse(
@@ -44,13 +44,12 @@ describe.if(onPatchLine)("0.7.x releases stay additive", () => {
     expect(narrowed).toEqual([]);
   });
 
+  // A release consumes every fragment and git keeps no empty directory, so
+  // a fresh checkout of a release commit has no fragment directory at all.
   test("no unreleased fragment has a Breaking section", () => {
-    const dir = join(ROOT, FRAGMENT_DIR);
-    const breaking = readdirSync(dir)
-      .filter((file) => file.endsWith(".md"))
-      .filter((file) =>
-        /^### Breaking\s*$/m.test(readFileSync(join(dir, file), "utf8")),
-      );
+    const breaking = readFragments(ROOT)
+      .filter((fragment) => fragment.sections.has("Breaking"))
+      .map((fragment) => fragment.name);
     expect(breaking).toEqual([]);
   });
 });
