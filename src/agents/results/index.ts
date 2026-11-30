@@ -8,6 +8,21 @@ export {
 } from "./changed-paths.js";
 export { agentResultJsonSchemas } from "./json-schemas.js";
 export type {
+  LeakScanBaselineEntry,
+  LeakScanEncoding,
+  LeakScanFinding,
+  LeakScanFindingCode,
+  LeakScanHit,
+  LeakScanIncomplete,
+  LeakScanInput,
+  LeakScanPathHit,
+  LeakScanResult,
+  LeakScanSecret,
+  LeakScanSource,
+  LeakScanSourceKind,
+} from "./leak-scan.js";
+export { LEAK_SCAN_FINDING_CODES, scanForLeaks } from "./leak-scan.js";
+export type {
   AgentResultById,
   AgentResultIssue,
   AgentResultParse,

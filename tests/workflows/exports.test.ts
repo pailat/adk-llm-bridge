@@ -195,12 +195,19 @@ describe("workflows public exports", () => {
     expect(name in workflowNode).toBe(false);
   });
 
-  test("./workflows/node exports only the Git worktree driver surface and the step write resolver", () => {
+  test("./workflows/node exports only the Git worktree driver surface, the step write resolver and the host-command contract", () => {
     expect(Object.keys(workflowNode).sort()).toEqual([
       "FileSystemWorkflowRepositoryMutationLock",
+      "HOST_COMMAND_ISSUE_CODES",
       "NodeGitWorktreeChangeDriver",
       "NodeGitWorktreeError",
+      "checkHostCommandPins",
       "createStepWriteRealPath",
+      "hostCommandDigest",
+      "hostProgramDigest",
+      "pinHostCommands",
+      "resolveHostCommand",
+      "validateHostCommand",
     ]);
   });
 

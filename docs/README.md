@@ -14,7 +14,7 @@ Guides and references for `adk-llm-bridge`. The package overview is in the
 | [OpenAI-compatible feature matrix](openai-compatible-feature-matrix.md) | Which ADK features each provider supports and how they degrade |
 | [Provider requests and responses](provider-requests-and-responses.md) | The model sent, `LLMRegistry` matching, finish reasons, tool-call ids, telemetry names, a keyless sample |
 | [External agent isolation](external-agent-isolation.md) | Host configuration, network off by default per driver, the confirmation guard |
-| [Agent result schemas](agent-result-schemas.md) | Standard `implement@1`, `tests@1`, `review@1` and `gate@1` results: JSON Schemas, parsers and the changed path check (experimental, needs zod >= 4) |
+| [Agent result schemas](agent-result-schemas.md) | Standard `implement@1`, `tests@1`, `review@1` and `gate@1` results: JSON Schemas, parsers, the changed path check and the post-run secret leak scan (experimental, needs zod >= 4) |
 | [MCP from a headless lane](mcp-headless-lane.md) | Reach a token-protected HTTP MCP server from a headless Claude lane: a `{ resolve }` header, or a loopback proxy that keeps resume on |
 | [Persisting Claude sessions](claude-session-store.md) | Mirror Claude Agent SDK sessions to durable storage, SQLite included (experimental) |
 | [Runtime conformance](runtime-conformance.md) | How local runtimes (Ollama, vLLM, LM Studio) are tested |
@@ -30,6 +30,7 @@ Guides and references for `adk-llm-bridge`. The package overview is in the
 | [Choosing storage providers](storage-providers.md) | Checkpoint and event providers, URIs, custom schemes, event export and limits |
 | [Workflows and ADK's `Workflow`](workflow-adk-interop.md) | Using workflows with ADK agents, interrupts and delegation |
 | [Workflow run spec](workflow-run-spec.md) | Run specs for lanes jobs: validation, plan, error codes and JSON Schema (experimental, needs zod >= 4) |
+| [Host commands and run pins](host-commands.md) | Host command contracts (argv template, symbolic cwd, env names) and the per-run pins that refuse a changed command (experimental) |
 
 ## Upstream reports
 

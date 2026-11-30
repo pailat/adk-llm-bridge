@@ -56,6 +56,8 @@ if (!parsed.ok) {
 | `CHANGED_PATH_REFUSAL_CODES` | `CHANGED_PATH_INVALID`, `CHANGED_PATH_OUTSIDE_ALLOWED_PATHS` |
 | `checkStepWrites({ owns, claimed, actual, ... })` | After a step: the files it changed against the paths it owns and the files its result claims; `{ ok, refusals }` |
 | `STEP_WRITE_REFUSAL_CODES` | The seven codes of `checkStepWrites`, frozen |
+| `scanForLeaks({ secrets, sources, ... })` | After a step: its outputs, transcripts and changed files searched for secret values; `{ ok, findings, counts, ... }`, see [post-run leak scan](#post-run-leak-scan) |
+| `LEAK_SCAN_FINDING_CODES` | The four codes of `scanForLeaks`, frozen |
 
 The JSON Schemas are written out by hand and use only `type`, `enum`,
 `properties`, `required`, `additionalProperties`, `items` and `minimum`.
@@ -202,3 +204,65 @@ and also:
 `ok` is `false` when any refusal is `high`. Owned paths are compared exactly
 and case-sensitively, as allowed paths are; an owned path that is not
 canonical throws `TypeError`.
+
+## Post-run leak scan
+
+After an agent step and before its gate, `scanForLeaks` looks for the exact
+values of the run's secrets (the values of the host env allowlist the step
+received) in what the step left behind: its result and artifacts
+(`output`), its transcripts (`transcript`) and the files it changed
+(`file`, such as the `actual` list of `checkStepWrites`).
+
+```ts
+import { scanForLeaks } from "adk-llm-bridge/agents/results";
+
+const scan = scanForLeaks({
+  secrets: allowlist.map((name) => ({ name, value: hostEnv[name] ?? "" })),
+  sources: [
+    { kind: "output", path: "result.json", content: resultText },
+    { kind: "transcript", path: "session.jsonl", content: transcriptChunks },
+    ...changed.map((path) => ({
+      kind: "file" as const,
+      path,
+      content: readFileSync(join(root, path)),
+    })),
+  ],
+  baseline, // known pre-existing hits: { path, secret, line }
+});
+if (!scan.ok) stopBeforeGate(scan.findings);
+```
+
+Each value is searched as is, escaped inside a JSON string (as
+`JSON.stringify` writes it, or with non-ASCII as `\uXXXX` in either hex
+case as Python and PHP write it, each with or without `/` escaped as `\/`)
+and percent-encoded (as `encodeURIComponent` or a form body with `+` for a
+space writes it, in either hex case), over the UTF-8 bytes of each source.
+Hex of mixed case within one value is not searched. One Aho-Corasick pass
+finds every value at once, so the time is linear in the bytes read, whatever
+the secrets. A source can be passed as a synchronous iterable of chunks
+(such as a generator over `readSync`); a value split across chunks is still
+found, a character split between two text chunks too. Values shorter than
+`minSecretLength` (8) are not searched and are listed by name in
+`skippedSecrets`. Each source path is scanned too, since the agent names
+the files it changes: every finding of a source reports its path with each
+value replaced by `[NAME]` (for example `notes/[ACME_API_KEY].txt`), while
+the baseline is matched against the original path. The result holds paths,
+secret names, lines and counts, never a value.
+
+| Code | Severity | When |
+|------|----------|------|
+| `LEAK_SECRET_FOUND` | high | A value appears at a path, secret and line the baseline does not list |
+| `LEAK_SECRET_KNOWN` | low | The same, listed in the baseline (pre-existing, rotation pending) |
+| `LEAK_SECRET_IN_PATH` | high | A value appears in a source's path; the baseline does not apply |
+| `LEAK_SCAN_INCOMPLETE` | high | A source was not read to its end: over `maxSourceBytes` (64 MiB), past `maxTotalBytes` (1 GiB), or its content threw |
+
+`ok` is `false` when a finding is `high` and `failClosed` is on (the
+default); with `failClosed: false` the findings are the same and `ok` is
+`true`. Findings past `maxFindings` (1,000) are dropped and
+`findingsTruncated` is set; the scan also keeps at most `maxFindings` hits
+per source while reading, so its memory stays bounded however many times a
+value repeats. `counts.found`, `counts.known` and the gate still cover
+every occurrence, including the dropped ones. More than 256 secrets, a
+repeated name, a value over 8 KiB, or searched forms over 4 MiB for all the
+secrets together (values whose encoded forms grow several times) throws
+`TypeError` before any source is read.
