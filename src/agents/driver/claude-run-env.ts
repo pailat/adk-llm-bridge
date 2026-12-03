@@ -126,20 +126,50 @@ export interface ClaudeBackgroundTask {
  *
  * @remarks
  * Each message carries the full set (replace semantics). Ambient tasks
- * (watchers and other tasks that are not work) are ignored. A Claude Code
- * version that does not send the message leaves the set empty; the
+ * (watchers and other tasks that are not work) are ignored unless requested.
+ * Before any snapshot arrives, task-start and terminal-notification bookends
+ * provide a conservative fallback. The
  * {@link CLAUDE_DISABLE_BACKGROUND_TASKS_ENV} default is the first guard.
  */
 export class ClaudeBackgroundTaskTracker {
   #tasks: ClaudeBackgroundTask[] = [];
+  #hasSnapshot = false;
 
   /**
-   * Reads one message; anything but `background_tasks_changed` is ignored.
+   * Creates a tracker for one process.
+   * @param includeAmbient - Include watchers that the runtime marks ambient.
+   */
+  constructor(private readonly includeAmbient = false) {}
+
+  /**
+   * Reads a background task snapshot, task start, or terminal task notification.
    *
    * @param message - One SDK message or parsed `stream-json` line.
    */
   observe(message: unknown): void {
     const record = asRecord(message);
+    const taskId = stringValue(record.task_id);
+    if (!this.#hasSnapshot && record.type === "system" && taskId) {
+      if (
+        record.subtype === "task_started" &&
+        record.is_backgrounded !== false
+      ) {
+        this.#tasks = this.#tasks.filter((task) => task.id !== taskId);
+        this.#tasks.push({
+          id: taskId,
+          type: stringValue(record.task_type) ?? "unknown",
+          description: stringValue(record.description) ?? "",
+        });
+        return;
+      }
+      if (
+        record.subtype === "task_notification" &&
+        ["completed", "failed", "stopped"].includes(String(record.status))
+      ) {
+        this.#tasks = this.#tasks.filter((task) => task.id !== taskId);
+        return;
+      }
+    }
     if (
       record.type !== "system" ||
       record.subtype !== "background_tasks_changed" ||
@@ -147,10 +177,13 @@ export class ClaudeBackgroundTaskTracker {
     ) {
       return;
     }
+    // Snapshots and bookends have unspecified ordering; once available, the
+    // snapshot alone is authoritative, including its ambient-task filter.
+    this.#hasSnapshot = true;
     this.#tasks = record.tasks.flatMap((item) => {
       const task = asRecord(item);
       const id = stringValue(task.task_id);
-      if (!id || task.ambient === true) return [];
+      if (!id || (task.ambient === true && !this.includeAmbient)) return [];
       return [
         {
           id,
@@ -161,7 +194,7 @@ export class ClaudeBackgroundTaskTracker {
     });
   }
 
-  /** The live, non-ambient background tasks. */
+  /** The live background tasks selected for this run. */
   pending(): readonly ClaudeBackgroundTask[] {
     return this.#tasks;
   }

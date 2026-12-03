@@ -120,7 +120,19 @@ function recordingSpawn(listing = "[]") {
     }
     return {
       stdout: (async function* () {
-        if (isListing) yield listing;
+        if (isListing)
+          yield JSON.stringify(
+            JSON.parse(listing).map(
+              (server: { name: string; enabled?: boolean }) => ({
+                ...server,
+                enabled: args.includes(
+                  `mcp_servers.${server.name}.enabled=false`,
+                )
+                  ? false
+                  : server.enabled,
+              }),
+            ),
+          );
       })(),
       stderr: null,
       exited: Promise.resolve(0),
@@ -303,7 +315,7 @@ describe("Codex drivers default to no network", () => {
     await collect(
       new CodexCliDriver({ spawn: spawn as CodexCliSpawn }).run(request(UNSET)),
     );
-    expect(state.listed).toBe(1);
+    expect(state.listed).toBe(2);
     expect(state.runArgs[0]).toContain("mcp_servers.web-srv.enabled=false");
   });
 

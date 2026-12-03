@@ -6,8 +6,10 @@
  * network even when the sandbox cannot. Without `allowNetwork: true` the
  * drivers list them with `codex mcp list --json` (same `CODEX_HOME`, env and
  * working directory as the run) and pass `-c mcp_servers.<name>.enabled=false`
- * for each one. Overriding the whole table (`-c mcp_servers={}`) does not
- * work: Codex merges config overrides, so the host entries survive.
+ * for each configured server. Plugins and apps are disabled before listing,
+ * so plugin-only entries never become incomplete transport tables. A second
+ * listing verifies that all configured servers are disabled. Overriding the
+ * whole table (`-c mcp_servers={}`) does not work: Codex merges config overrides, so the host entries survive.
  *
  * Internal: not part of the public API.
  */
@@ -58,6 +60,10 @@ export interface CodexMcpListOptions {
    * must run the listing the same way.
    */
   prefixArgs?: readonly string[];
+  /** Config overrides applied to the listing. */
+  configOverrides?: readonly string[];
+  /** Return only servers that remain enabled, for verification. */
+  enabledOnly?: boolean;
   /** The environment of the run (carries `CODEX_HOME`). */
   env: Record<string, string>;
   /** The working directory of the run (project config is resolved from it). */
@@ -65,7 +71,7 @@ export interface CodexMcpListOptions {
 }
 
 /**
- * Lists the names of the MCP servers Codex would start, enabled or not.
+ * Lists MCP server names, honoring overrides and the enabled-only filter.
  * Rejects when the listing cannot be trusted.
  */
 export type CodexMcpLister = (
@@ -97,10 +103,20 @@ export async function listCodexMcpServers(
   spawn: CodexMcpListSpawn = spawnSubprocess,
 ): Promise<readonly string[]> {
   const prefix = options.prefixArgs ?? [];
-  const child = spawn(options.command, [...prefix, "mcp", "list", "--json"], {
-    cwd: options.cwd,
-    env: options.env,
-  });
+  const child = spawn(
+    options.command,
+    [
+      ...prefix,
+      "mcp",
+      "list",
+      "--json",
+      ...(options.configOverrides ?? []).flatMap((value) => ["-c", value]),
+    ],
+    {
+      cwd: options.cwd,
+      env: options.env,
+    },
+  );
   const controller = new AbortController();
   const supervisor = superviseSubprocess(child, controller.signal, {
     killGraceMs: 500,
@@ -121,7 +137,7 @@ export async function listCodexMcpServers(
     if (exitCode !== 0) {
       throw new Error(`codex mcp list exited with code ${exitCode}`);
     }
-    return parseCodexMcpList(stdout);
+    return parseCodexMcpList(stdout, options.enabledOnly);
   } finally {
     clearTimeout(timer);
     supervisor.release();
@@ -133,21 +149,29 @@ export async function listCodexMcpServers(
  * of objects with a `name`.
  *
  * @param stdout - The command's output.
+ * @param enabledOnly - Return only servers not explicitly disabled.
  * @returns The server names.
  * @throws Error when the output is not that shape.
  */
-export function parseCodexMcpList(stdout: string): readonly string[] {
+export function parseCodexMcpList(
+  stdout: string,
+  enabledOnly = false,
+): readonly string[] {
   const parsed: unknown = JSON.parse(stdout.trim() || "null");
   if (!Array.isArray(parsed)) {
     throw new Error("codex mcp list --json did not print a JSON array");
   }
-  return parsed.map((entry) => {
-    const name = (entry as { name?: unknown } | null)?.name;
-    if (typeof name !== "string" || name.length === 0) {
-      throw new Error("codex mcp list --json printed a server without a name");
-    }
-    return name;
-  });
+  return parsed
+    .filter((entry) => !enabledOnly || entry?.enabled !== false)
+    .map((entry) => {
+      const name = (entry as { name?: unknown } | null)?.name;
+      if (typeof name !== "string" || name.length === 0) {
+        throw new Error(
+          "codex mcp list --json printed a server without a name",
+        );
+      }
+      return name;
+    });
 }
 
 /** Result of {@link codexMcpDisableOverrides}. */
@@ -187,10 +211,12 @@ export async function codexMcpDisableOverrides(
     return { overrides: [] };
   }
   const lister = options.lister ?? listCodexMcpServers;
+  const featureOverrides = ["features.plugins=false", "features.apps=false"];
   let listed: readonly string[] = [];
   try {
     listed = await lister({
       command: options.command,
+      configOverrides: featureOverrides,
       ...(options.prefixArgs === undefined
         ? {}
         : { prefixArgs: options.prefixArgs }),
@@ -216,6 +242,7 @@ export async function codexMcpDisableOverrides(
       "CODEX_MCP_LIST_FAILED",
       `${options.runtime} could not list its MCP servers (${reason}); running anyway because allowUnenforcedNetwork is set.`,
     );
+    return { overrides: featureOverrides };
   }
   const names = [...new Set([...listed, ...(options.configuredNames ?? [])])];
   const unsafe = names.filter((name) => !SAFE_SERVER_NAME.test(name));
@@ -226,11 +253,41 @@ export async function codexMcpDisableOverrides(
       ),
     };
   }
-  return {
-    overrides: names
+  const overrides = [
+    ...featureOverrides,
+    ...names
       .filter((name) => SAFE_SERVER_NAME.test(name))
       .map((name) => `mcp_servers.${name}.enabled=false`),
-  };
+  ];
+  try {
+    const enabled = await lister({
+      command: options.command,
+      prefixArgs: options.prefixArgs,
+      env: options.env,
+      cwd: options.cwd,
+      configOverrides: [
+        ...featureOverrides,
+        ...listed
+          .filter((name) => SAFE_SERVER_NAME.test(name))
+          .map((name) => `mcp_servers.${name}.enabled=false`),
+      ],
+      enabledOnly: true,
+    });
+    if (enabled.length > 0) {
+      return {
+        refusal: networkUnenforceable(
+          `${options.runtime} MCP server ${JSON.stringify(enabled[0])} remains enabled after disabling host servers.`,
+        ),
+      };
+    }
+  } catch (error) {
+    return {
+      refusal: networkUnenforceable(
+        `${options.runtime} could not verify disabled MCP servers (${error instanceof Error ? error.message : String(error)}).`,
+      ),
+    };
+  }
+  return { overrides };
 }
 
 /**

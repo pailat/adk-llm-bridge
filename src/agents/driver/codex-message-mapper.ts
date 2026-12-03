@@ -189,12 +189,32 @@ function codexEventType(record: Record<string, unknown>): string {
   return stringValue(record.type) ?? stringValue(record.event) ?? "unknown";
 }
 
+function isToolHostFailure(message: string): boolean {
+  const grpcMarker = "grpc";
+  const hostMarker = "code-mode host";
+  // Keep ordered phrases on the same line, as with a regex dot without `s`.
+  for (const line of message.toLowerCase().split(/[\n\r\u2028\u2029]/)) {
+    const grpc = line.indexOf(grpcMarker);
+    const host = line.indexOf(hostMarker);
+    if (
+      (grpc !== -1 && line.includes(hostMarker, grpc + grpcMarker.length)) ||
+      (host !== -1 && line.includes("timed out", host + hostMarker.length)) ||
+      line.includes("session opening response")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function codexError(
   message: string,
   source: Record<string, unknown>,
   timestamp: number | undefined,
 ): ExternalAgentEvent {
-  const explicitCode = stringValue(source.code);
+  const explicitCode =
+    stringValue(source.code) ??
+    (isToolHostFailure(message) ? "CODEX_TOOL_HOST_FAILURE" : undefined);
   // Same classifier as the Codex SDK driver: a usage cap becomes a
   // non-recoverable QUOTA_EXHAUSTED, a rate limit stays recoverable.
   // An explicit code on the line wins, unless it is a classifier subtype key
@@ -269,8 +289,31 @@ function normalizeCodexEvent(value: unknown): ExternalAgentEvent | undefined {
         name: toolName,
         result: item.result ?? item.aggregated_output ?? item,
         callId: stringValue(item.id),
-        error: extractErrorMessage(item.error),
-        metadata: { ...(itemType ? { itemType } : {}), builtin: true },
+        error:
+          extractErrorMessage(item.error) ??
+          (item.status === "failed" ||
+          (typeof item.exit_code === "number" && item.exit_code !== 0)
+            ? (stringValue(item.aggregated_output) ?? "Codex tool failed")
+            : undefined),
+        metadata: {
+          ...(itemType ? { itemType } : {}),
+          builtin: true,
+          ...(item.status === undefined ? {} : { status: item.status }),
+          ...(item.exit_code === undefined ? {} : { exitCode: item.exit_code }),
+          ...((item.error !== undefined ||
+            item.status === "failed" ||
+            (typeof item.exit_code === "number" && item.exit_code !== 0)) &&
+          /gRPC|code-mode host|session opening response/i.test(
+            extractErrorMessage(item.error) ??
+              stringValue(item.aggregated_output) ??
+              "",
+          )
+            ? { failureKind: "infrastructure" }
+            : item.status === "failed" ||
+                (typeof item.exit_code === "number" && item.exit_code !== 0)
+              ? { failureKind: "command" }
+              : {}),
+        },
         timestamp,
       };
     }
@@ -285,7 +328,15 @@ function normalizeCodexEvent(value: unknown): ExternalAgentEvent | undefined {
       input:
         itemType === "command_execution" && item.command !== undefined
           ? { command: item.command }
-          : (record.input ?? record.arguments ?? item.input ?? item.arguments),
+          : (record.input ??
+            record.arguments ??
+            item.input ??
+            item.arguments ??
+            (itemType === "file_change"
+              ? { changes: item.changes }
+              : itemType === "web_search"
+                ? { query: item.query }
+                : undefined)),
       callId: stringValue(item.id),
       metadata: { ...(itemType ? { itemType } : {}), builtin: true },
       timestamp,
@@ -338,11 +389,19 @@ function extractToolName(record: Record<string, unknown>): string | undefined {
     return (
       stringValue(item.name) ??
       stringValue(item.tool_name) ??
-      stringValue(item.tool)
+      stringValue(item.tool) ??
+      itemType
     );
   }
-  if (itemType === "command_execution") {
-    return "command_execution";
+  if (
+    [
+      "command_execution",
+      "file_change",
+      "web_search",
+      "image_generation",
+    ].includes(itemType)
+  ) {
+    return itemType;
   }
 
   return undefined;
