@@ -45,6 +45,20 @@ describe("Codex message mapper: stream shapes", () => {
     );
   });
 
+  test("a long run of grpc text classifies quickly as a generic error", () => {
+    const message = "grpc".repeat(100_000);
+    const start = performance.now();
+    const event = normalizeCodexJsonlEvent({ type: "error", message });
+    const elapsed = performance.now() - start;
+
+    expect(event).toMatchObject({
+      type: "error",
+      code: "EXTERNAL_AGENT_ERROR",
+      recoverable: false,
+    });
+    expect(elapsed).toBeLessThan(1_000);
+  });
+
   test("turn.completed carries the usage the shared helper computes, with no invented cost", () => {
     const usage = {
       input_tokens: 100,

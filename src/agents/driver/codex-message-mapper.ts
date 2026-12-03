@@ -189,6 +189,24 @@ function codexEventType(record: Record<string, unknown>): string {
   return stringValue(record.type) ?? stringValue(record.event) ?? "unknown";
 }
 
+function isToolHostFailure(message: string): boolean {
+  const grpcMarker = "grpc";
+  const hostMarker = "code-mode host";
+  // Keep ordered phrases on the same line, as with a regex dot without `s`.
+  for (const line of message.toLowerCase().split(/[\n\r\u2028\u2029]/)) {
+    const grpc = line.indexOf(grpcMarker);
+    const host = line.indexOf(hostMarker);
+    if (
+      (grpc !== -1 && line.includes(hostMarker, grpc + grpcMarker.length)) ||
+      (host !== -1 && line.includes("timed out", host + hostMarker.length)) ||
+      line.includes("session opening response")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function codexError(
   message: string,
   source: Record<string, unknown>,
@@ -196,11 +214,7 @@ function codexError(
 ): ExternalAgentEvent {
   const explicitCode =
     stringValue(source.code) ??
-    (/gRPC.*code-mode host|code-mode host.*timed out|session opening response/i.test(
-      message,
-    )
-      ? "CODEX_TOOL_HOST_FAILURE"
-      : undefined);
+    (isToolHostFailure(message) ? "CODEX_TOOL_HOST_FAILURE" : undefined);
   // Same classifier as the Codex SDK driver: a usage cap becomes a
   // non-recoverable QUOTA_EXHAUSTED, a rate limit stays recoverable.
   // An explicit code on the line wins, unless it is a classifier subtype key
