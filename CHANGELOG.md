@@ -6,7 +6,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Breaking
+### Changed
 
 - Codex runs without `allowNetwork: true` disable plugins and apps on all
   listings and execution, and verify that configured MCP servers are disabled
