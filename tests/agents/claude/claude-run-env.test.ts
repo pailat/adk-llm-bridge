@@ -55,7 +55,10 @@ async function collect(
 
 function sdkDriver(
   messages: readonly unknown[],
-  config: { allowBackgroundTasks?: boolean } = {},
+  config: {
+    allowBackgroundTasks?: boolean;
+    includeAmbientBackgroundTasks?: boolean;
+  } = {},
   onOptions?: (options: Record<string, unknown>) => void,
 ): ClaudeAgentSdkDriver {
   return new ClaudeAgentSdkDriver({
@@ -75,7 +78,10 @@ function sdkDriver(
 
 function cliDriver(
   lines: readonly unknown[],
-  config: { allowBackgroundTasks?: boolean } = {},
+  config: {
+    allowBackgroundTasks?: boolean;
+    includeAmbientBackgroundTasks?: boolean;
+  } = {},
   onSpawn?: (options: ClaudeCliSpawnOptions) => void,
   exitCode = 0,
 ): ClaudeCliDriver {
@@ -175,6 +181,38 @@ describe("a run that ends with a background task still running fails", () => {
       );
     });
 
+    test(`${name}: task start and notification track background lifecycle`, async () => {
+      const start = {
+        type: "system",
+        subtype: "task_started",
+        task_id: "task",
+        task_type: "local_bash",
+        description: "background work",
+      };
+      const pending = await collect(run([INIT, start, RESULT]));
+      expect(pending).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          code: EXTERNAL_AGENT_BACKGROUND_TASK_PENDING,
+        }),
+      );
+      expect(pending.at(-1)).toMatchObject({ type: "completed", exitCode: 1 });
+      const ended = await collect(
+        run([
+          INIT,
+          start,
+          {
+            type: "system",
+            subtype: "task_notification",
+            task_id: "task",
+            status: "completed",
+          },
+          RESULT,
+        ]),
+      );
+      expect(ended.at(-1)).toMatchObject({ type: "completed", exitCode: 0 });
+    });
+
     test(`${name}: a task that finished before the result is fine`, async () => {
       const events = await collect(
         run([INIT, tasksChanged([BASH_TASK]), tasksChanged([]), RESULT]),
@@ -191,6 +229,29 @@ describe("a run that ends with a background task still running fails", () => {
       expect(events.at(-1)).toMatchObject({ type: "completed", exitCode: 0 });
     });
   }
+
+  test("both drivers can count ambient Monitor tasks as unfinished work", async () => {
+    const messages = [
+      INIT,
+      tasksChanged([
+        { task_id: "monitor", task_type: "local_monitor", ambient: true },
+      ]),
+      RESULT,
+    ];
+    for (const driver of [
+      sdkDriver(messages, { includeAmbientBackgroundTasks: true }),
+      cliDriver(messages, { includeAmbientBackgroundTasks: true }),
+    ]) {
+      const events = await collect(driver.run(REQUEST));
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          code: EXTERNAL_AGENT_BACKGROUND_TASK_PENDING,
+        }),
+      );
+      expect(events.at(-1)).toMatchObject({ type: "completed", exitCode: 1 });
+    }
+  });
 
   test("SDK: a stream that ends without a result while a task runs fails", async () => {
     const events = await collect(
@@ -231,6 +292,32 @@ describe("a run that ends with a background task still running fails", () => {
     expect(error?.type === "error" && error.message).toContain(
       "7 background tasks were still running (t0 (local_agent), t1 (local_agent), t2 (local_agent), t3 (local_agent), t4 (local_agent) and 2 more)",
     );
+  });
+
+  test("snapshots win over late bookends and foreground starts are ignored", () => {
+    const tracker = new ClaudeBackgroundTaskTracker();
+    tracker.observe({
+      type: "system",
+      subtype: "task_started",
+      task_id: "foreground",
+      is_backgrounded: false,
+    });
+    expect(tracker.pending()).toEqual([]);
+    tracker.observe(tasksChanged([]));
+    tracker.observe({
+      type: "system",
+      subtype: "task_started",
+      task_id: "late",
+    });
+    expect(tracker.pending()).toEqual([]);
+    tracker.observe(tasksChanged([BASH_TASK]));
+    tracker.observe({
+      type: "system",
+      subtype: "task_notification",
+      task_id: "b1",
+      status: "completed",
+    });
+    expect(tracker.pending()).toHaveLength(1);
   });
 
   test("the tracker replaces its set on each message and ignores others", () => {

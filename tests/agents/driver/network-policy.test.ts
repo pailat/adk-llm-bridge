@@ -63,7 +63,18 @@ function countingSpawn(listing = "[]") {
       state.listed++;
       return {
         stdout: (async function* () {
-          yield listing;
+          yield JSON.stringify(
+            JSON.parse(listing).map(
+              (server: { name: string; enabled?: boolean }) => ({
+                ...server,
+                enabled: args.includes(
+                  `mcp_servers.${server.name}.enabled=false`,
+                )
+                  ? false
+                  : server.enabled,
+              }),
+            ),
+          );
         })(),
         stderr: null,
         exited: Promise.resolve(0),
@@ -207,7 +218,7 @@ describe("Codex host MCP servers under allowNetwork: false", () => {
     await collect(
       driver.run({ ...request(NO_NETWORK), workingDirectory: "/work" }),
     );
-    expect(state.listed).toBe(1);
+    expect(state.listed).toBe(2);
     expect(state.spawned).toBe(1);
     expect(seen[0]?.cwd).toBe("/work");
     const args = state.runArgs[0] ?? [];
@@ -238,7 +249,7 @@ describe("Codex host MCP servers under allowNetwork: false", () => {
         request({ mode: "workspace-write" }),
       ),
     );
-    expect(state.listed).toBe(1);
+    expect(state.listed).toBe(2);
     expect(state.runArgs[0]).toContain("mcp_servers.web-srv.enabled=false");
   });
 
@@ -358,14 +369,16 @@ describe("Codex host MCP servers under allowNetwork: false", () => {
         config: { mcp_servers: { own: { command: "x" } } },
         listMcpServers: async (options) => {
           listed.push(options);
-          return parseCodexMcpList(HOST_SERVERS);
+          return options.enabledOnly ? [] : parseCodexMcpList(HOST_SERVERS);
         },
       }).run({ ...request(NO_NETWORK), workingDirectory: "/work" }),
     );
-    expect(listed).toEqual([
+    expect(listed.slice(0, 1)).toEqual([
       expect.objectContaining({ command: "/opt/codex", cwd: "/work" }),
     ]);
     expect(constructed[0]?.configOverrides).toEqual([
+      "features.plugins=false",
+      "features.apps=false",
       "mcp_servers.web-srv.enabled=false",
       "mcp_servers.docs_api.enabled=false",
       "mcp_servers.own.enabled=false",
@@ -620,7 +633,7 @@ describe.if(PLATFORM !== undefined)(
             },
           }).run(request(NO_NETWORK)),
         );
-        expect(listed).toEqual([]);
+        expect(listed.slice(0, 1)).toEqual([]);
         expect(events.find((event) => event.type === "error")).toMatchObject({
           code: "MISSING_BINARY",
         });
@@ -667,7 +680,7 @@ describe.if(PLATFORM !== undefined)(
           }).run(request({ mode: "workspace-write", allowNetwork: true })),
         );
         expect(events.find((event) => event.type === "error")).toBeUndefined();
-        expect(listed).toEqual([]);
+        expect(listed.slice(0, 1)).toEqual([]);
         expect(constructed).toHaveLength(1);
         expect(constructed[0]?.codexPathOverride).toBeUndefined();
         expect(threads).toBe(1);

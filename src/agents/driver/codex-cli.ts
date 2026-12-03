@@ -1,3 +1,4 @@
+import { InputValidationError } from "@google/adk";
 import { parseJson } from "../../utils/json.js";
 import { warn } from "../../utils/log.js";
 import {
@@ -304,6 +305,11 @@ const CODEX_CLI_BOOLEAN_OPTIONS = [
 /** Options for {@link CodexCliDriver}. */
 export interface CodexCliDriverConfig {
   /**
+   * Maximum number of tool calls to report per run; matching results are retained.
+   * @defaultValue Unlimited
+   */
+  maxToolEvents?: number;
+  /**
    * The Codex executable.
    *
    * @defaultValue The command of the Codex provider (`codex`).
@@ -428,7 +434,7 @@ export interface CodexCliDriverConfig {
   spawn?: CodexCliSpawn;
   /**
    * Ambient environment to copy `PATH`, `HOME`, `USER`, `SHELL` and
-   * `XDG_CONFIG_HOME` from.
+   * `XDG_CONFIG_HOME` and `CODEX_HOME` from.
    *
    * @defaultValue `process.env`
    */
@@ -475,6 +481,9 @@ export interface CodexCliDriverConfig {
    * Lists Codex's host MCP servers. Without `allowNetwork: true` each listed
    * server is turned off with `-c mcp_servers.<name>.enabled=false`, because
    * MCP servers run outside the Codex sandbox and can reach the network.
+   * Listings disable plugins/apps first; a second listing with
+   * `configOverrides` and `enabledOnly: true` verifies the overrides.
+   * Custom listers must honor both fields.
    *
    * @defaultValue Runs `<command> mcp list --json` through `spawn`, with the
    * run's environment and working directory.
@@ -525,6 +534,7 @@ function codexCliMissing(): ExternalAgentPolicyError {
  *   uses, and `@openai/codex-sdk` is not needed.
  */
 export class CodexCliDriver extends SubprocessJsonlDriver {
+  readonly #maxToolEvents: number;
   readonly #spawn: CodexCliSpawn;
   readonly #builtInSpawn: boolean;
   readonly #env: Record<string, string | undefined>;
@@ -541,7 +551,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
    * @param config - Driver options; all optional.
    * @throws InputValidationError (from `@google/adk`) when `command` is empty,
    * `killGraceMs` is not a finite number of at least 0, or `args` is not an
-   * array of strings.
+   * array of strings, or `maxToolEvents` is not a non-negative safe integer.
    * @throws InputValidationError (from `@google/adk`) when a boolean option
    * (see the config's `?: boolean` fields) is set to a non-boolean value such
    * as the string `"false"`.
@@ -555,6 +565,14 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
    * and `model` is absent.
    */
   constructor(config: CodexCliDriverConfig = {}) {
+    if (
+      config.maxToolEvents !== undefined &&
+      (!Number.isSafeInteger(config.maxToolEvents) || config.maxToolEvents < 0)
+    ) {
+      throw new InputValidationError(
+        "CodexCliDriver: maxToolEvents must be a non-negative safe integer",
+      );
+    }
     assertKnownDriverOptions("CodexCliDriver", config, CODEX_CLI_OPTION_KEYS);
     validateDriverConfig("CodexCliDriver", config, CODEX_CLI_BOOLEAN_OPTIONS);
     validateLaunchConfig("CodexCliDriver", config);
@@ -584,6 +602,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       entry: config.entry,
       args: config.args,
     });
+    this.#maxToolEvents = config.maxToolEvents ?? Infinity;
     this.#spawn = config.spawn ?? spawnSubprocess;
     this.#builtInSpawn = config.spawn === undefined;
     this.#env = config.env ?? process.env;
@@ -710,6 +729,8 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     // The one run loop lives in `runCodexTurn`: this driver only supplies a
     // client whose threads run `codex exec --json`.
     const client = this.#client(request, launch, env, mcp.overrides);
+    const toolStarts = new Map<string, number>();
+    let toolCount = 0;
     yield* runCodexTurn({
       request,
       open: () => ({ client, threadOptions: {} }),
@@ -717,7 +738,43 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       stateKey: undefined,
       normalize: (event) => {
         const normalized = normalizeCodexTransportEvent(event);
-        return normalized ? [normalized] : [];
+        if (!normalized) return [];
+        if (normalized.type === "tool_call") {
+          if (toolCount >= this.#maxToolEvents) return [];
+          toolCount++;
+          if (normalized.callId) toolStarts.set(normalized.callId, Date.now());
+          normalized.metadata = {
+            ...normalized.metadata,
+            shortArgs: JSON.stringify(normalized.input)?.slice(0, 240),
+          };
+        }
+        if (normalized.type === "tool_result") {
+          const start = normalized.callId
+            ? toolStarts.get(normalized.callId)
+            : undefined;
+          if (start === undefined && toolCount >= this.#maxToolEvents)
+            return [];
+          const lateCall =
+            start === undefined
+              ? normalizeCodexJsonlEvent({ ...event, type: "item.started" })
+              : undefined;
+          if (lateCall?.type === "tool_call") {
+            toolCount++;
+            lateCall.metadata = {
+              ...lateCall.metadata,
+              shortArgs: JSON.stringify(lateCall.input)?.slice(0, 240),
+            };
+          }
+          normalized.metadata = {
+            ...normalized.metadata,
+            ...(start === undefined ? {} : { durationMs: Date.now() - start }),
+          };
+          if (normalized.callId) toolStarts.delete(normalized.callId);
+          return lateCall?.type === "tool_call"
+            ? [lateCall, normalized]
+            : [normalized];
+        }
+        return [normalized];
       },
       describeError: (error) => cliErrorEvent(error),
       endOnAbort: true,
@@ -824,7 +881,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
    *
    * @remarks
    * Security invariant: this is an allowlist. Only `PATH`, `HOME`, `USER`,
-   * `SHELL` and `XDG_CONFIG_HOME` are carried over from the ambient
+   * `SHELL`, `XDG_CONFIG_HOME` and `CODEX_HOME` are carried over from the ambient
    * environment, plus the keys in the provider `envAllowlist` that an `env`
    * credential supplies. Other secrets in the host environment never reach the
    * agent.

@@ -75,6 +75,10 @@ describe("Codex CLI driver", () => {
       "sandbox_workspace_write.network_access=false",
       "-c",
       'web_search="disabled"',
+      "-c",
+      "features.plugins=false",
+      "-c",
+      "features.apps=false",
       "--",
       "system instruction\n\nuser request",
     ]);
@@ -213,7 +217,7 @@ describe("Codex CLI driver", () => {
       type: "tool_call",
       name: "shell",
       input: { cmd: "ls" },
-      metadata: { builtin: true },
+      metadata: { builtin: true, shortArgs: '{"cmd":"ls"}' },
       timestamp: undefined,
     });
     expect(events.filter((event) => event.type === "completed")).toEqual([
@@ -297,7 +301,7 @@ describe("Codex CLI driver", () => {
       name: "workflow_get",
       input: {},
       callId: "call-1",
-      metadata: { itemType: "mcp_tool_call", builtin: true },
+      metadata: { itemType: "mcp_tool_call", builtin: true, shortArgs: "{}" },
       timestamp: undefined,
     });
     expect(events).toContainEqual({
@@ -306,7 +310,11 @@ describe("Codex CLI driver", () => {
       result: { ok: true },
       callId: "call-1",
       error: undefined,
-      metadata: { itemType: "mcp_tool_call", builtin: true },
+      metadata: {
+        itemType: "mcp_tool_call",
+        builtin: true,
+        durationMs: expect.any(Number),
+      },
       timestamp: undefined,
     });
     expect(events).toContainEqual({

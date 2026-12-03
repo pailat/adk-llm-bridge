@@ -156,7 +156,12 @@ describe("child metadata is namespaced where child lines are read", () => {
         "tool_result",
       ]);
       for (const event of childEvents) {
-        expect((event as { metadata?: unknown }).metadata).toEqual(namespaced);
+        expect((event as { metadata?: unknown }).metadata).toEqual({
+          ...namespaced,
+          ...(provider.id === "codex" && event.type === "tool_result"
+            ? { durationMs: expect.any(Number) }
+            : {}),
+        });
       }
     });
   }

@@ -218,6 +218,7 @@ const CLAUDE_CLI_BOOLEAN_OPTIONS = [
   "allowUnsandboxedShell",
   "allowLocalBinding",
   "allowBackgroundTasks",
+  "includeAmbientBackgroundTasks",
   "allowUnenforcedPaths",
 ] as const;
 
@@ -440,6 +441,10 @@ export interface ClaudeCliDriverConfig {
    * @defaultValue false
    */
   allowBackgroundTasks?: boolean;
+  /** Count ambient background tasks, including Monitor watchers, as unfinished work.
+   * @defaultValue false
+   */
+  includeAmbientBackgroundTasks?: boolean;
 
   /**
    * Opt-in: variables the host passes to the tools of the run, apart from
@@ -538,6 +543,7 @@ export class ClaudeCliDriver extends SubprocessJsonlDriver {
   readonly #allowUnsandboxedShell: boolean;
   readonly #allowLocalBinding: boolean;
   readonly #allowBackgroundTasks: boolean;
+  readonly #includeAmbientBackgroundTasks: boolean;
   readonly #toolEnv: CheckedClaudeToolEnv | undefined;
   readonly #allowUnenforcedPaths: boolean;
   readonly #model: string | undefined;
@@ -639,6 +645,8 @@ export class ClaudeCliDriver extends SubprocessJsonlDriver {
     this.#allowUnsandboxedShell = config.allowUnsandboxedShell ?? false;
     this.#allowLocalBinding = config.allowLocalBinding ?? false;
     this.#allowBackgroundTasks = config.allowBackgroundTasks ?? false;
+    this.#includeAmbientBackgroundTasks =
+      config.includeAmbientBackgroundTasks ?? false;
     this.#toolEnv = toolEnv;
     this.#allowUnenforcedPaths = config.allowUnenforcedPaths ?? false;
     this.#model = model;
@@ -870,7 +878,9 @@ export class ClaudeCliDriver extends SubprocessJsonlDriver {
       // The tools the session's system/init reported, for the stop message.
       let offeredTools: string[] | undefined;
       // Background tasks still live when the run ends fail it.
-      const backgroundTasks = new ClaudeBackgroundTaskTracker();
+      const backgroundTasks = new ClaudeBackgroundTaskTracker(
+        this.#includeAmbientBackgroundTasks,
+      );
       let sawOutput = false;
       for await (const line of readLines(child.stdout)) {
         if (signal?.aborted) {

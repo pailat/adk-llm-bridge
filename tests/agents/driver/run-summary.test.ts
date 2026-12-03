@@ -447,7 +447,11 @@ describe("Codex CLI tool calls", () => {
       name: "command_execution",
       input: { command: "git status" },
       callId: "cmd-2",
-      metadata: { itemType: "command_execution", builtin: true },
+      metadata: {
+        itemType: "command_execution",
+        builtin: true,
+        shortArgs: '{"command":"git status"}',
+      },
       timestamp: undefined,
     });
   });

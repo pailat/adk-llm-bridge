@@ -409,7 +409,16 @@ describe("Codex lists its MCP servers through the same interpreter + entry", () 
 
     expect(calls[0]).toEqual([
       "node",
-      [...PREFIX(entry), "mcp", "list", "--json"],
+      [
+        ...PREFIX(entry),
+        "mcp",
+        "list",
+        "--json",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.apps=false",
+      ],
     ]);
     expect(calls[1]?.[0]).toBe("node");
     expect(calls[1]?.[1].slice(0, 3)).toEqual(PREFIX(entry));

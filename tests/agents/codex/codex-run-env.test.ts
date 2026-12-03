@@ -46,13 +46,13 @@ describe("Codex run environment", () => {
     });
   });
 
-  test("the CLI profile copies only the five base variables", () => {
+  test("the CLI profile copies base variables and CODEX_HOME", () => {
     const env = buildCodexEnv(AMBIENT, request(), {
       ambientPassthrough: false,
     });
 
     expect(Object.keys(env).sort()).toEqual(
-      ["HOME", "PATH", "SHELL", "USER", "XDG_CONFIG_HOME"].sort(),
+      ["HOME", "PATH", "SHELL", "USER", "XDG_CONFIG_HOME", "CODEX_HOME"].sort(),
     );
   });
 

@@ -15,12 +15,19 @@ import {
 /**
  * Variables every Codex run copies from the ambient environment.
  */
-const CODEX_BASE_ENV = ["PATH", "HOME", "USER", "SHELL", "XDG_CONFIG_HOME"];
+const CODEX_BASE_ENV = [
+  "PATH",
+  "HOME",
+  "USER",
+  "SHELL",
+  "XDG_CONFIG_HOME",
+  "CODEX_HOME",
+];
 
 /**
  * Ambient environment variables forwarded into the Codex SDK's replacement
  * env (the SDK does not inherit `process.env`). Covers proxy/cert egress
- * configuration plus a custom shell `CODEX_HOME`.
+ * configuration. `CODEX_HOME` is part of every run's base environment.
  */
 const CODEX_AMBIENT_PASSTHROUGH = [
   "HTTPS_PROXY",
@@ -31,7 +38,6 @@ const CODEX_AMBIENT_PASSTHROUGH = [
   "no_proxy",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
-  "CODEX_HOME",
 ];
 
 /** Which Codex binary a run uses, and where the driver looked. */
@@ -52,9 +58,9 @@ export interface CodexBinaryResolution {
 /** Options for {@link buildCodexEnv}. */
 export interface CodexEnvOptions {
   /**
-   * Also forward the ambient proxy, certificate and `CODEX_HOME` variables.
+   * Also forward the ambient proxy and certificate variables.
    * The SDK builds a replacement env, so it needs them; the CLI transport
-   * keeps to the five base variables.
+   * keeps to the base variables and `CODEX_HOME`.
    */
   ambientPassthrough: boolean;
 }
@@ -64,8 +70,8 @@ export interface CodexEnvOptions {
  *
  * @remarks
  * Security invariant: this is an allowlist. Only `PATH`, `HOME`, `USER`,
- * `SHELL` and `XDG_CONFIG_HOME` are copied from the ambient environment (plus
- * proxy, certificate and `CODEX_HOME` variables with `ambientPassthrough`),
+ * `SHELL`, `XDG_CONFIG_HOME` and `CODEX_HOME` are copied from the ambient
+ * environment (plus proxy and certificate variables with `ambientPassthrough`),
  * and the keys in the provider `envAllowlist` that an `env` credential
  * supplies, which override the ambient values. Other secrets in the host
  * environment never reach the agent.

@@ -303,6 +303,7 @@ const CLAUDE_AGENT_SDK_BOOLEAN_OPTIONS = [
   "allowUnsandboxedShell",
   "allowLocalBinding",
   "allowBackgroundTasks",
+  "includeAmbientBackgroundTasks",
   "strictBinaryResolution",
   "forkSession",
 ] as const;
@@ -607,6 +608,10 @@ export interface ClaudeAgentSdkDriverConfig {
    * @defaultValue false
    */
   allowBackgroundTasks?: boolean;
+  /** Count ambient background tasks, including Monitor watchers, as unfinished work.
+   * @defaultValue false
+   */
+  includeAmbientBackgroundTasks?: boolean;
 
   /**
    * Opt-in: variables the host passes to the tools of the run (a `gh` token,
@@ -912,6 +917,7 @@ export class ClaudeAgentSdkDriver {
   readonly #allowUnsandboxedShell: boolean;
   readonly #allowLocalBinding: boolean;
   readonly #allowBackgroundTasks: boolean;
+  readonly #includeAmbientBackgroundTasks: boolean;
   readonly #toolEnv: CheckedClaudeToolEnv | undefined;
   readonly #strictBinaryResolution: boolean;
   // Maps an ADK session id -> the SDK session id captured from the
@@ -1056,6 +1062,8 @@ export class ClaudeAgentSdkDriver {
     this.#allowUnsandboxedShell = config.allowUnsandboxedShell ?? false;
     this.#allowLocalBinding = config.allowLocalBinding ?? false;
     this.#allowBackgroundTasks = config.allowBackgroundTasks ?? false;
+    this.#includeAmbientBackgroundTasks =
+      config.includeAmbientBackgroundTasks ?? false;
     this.#strictBinaryResolution = config.strictBinaryResolution ?? false;
   }
 
@@ -1230,7 +1238,9 @@ export class ClaudeAgentSdkDriver {
     // Reads of the session's own tool-results directory under allowedPaths.
     let sessionReads: SessionToolResultsReads | undefined;
     // Background tasks still live when the result arrives fail the run.
-    const backgroundTasks = new ClaudeBackgroundTaskTracker();
+    const backgroundTasks = new ClaudeBackgroundTaskTracker(
+      this.#includeAmbientBackgroundTasks,
+    );
     let runTemp: ClaudeRunTempDir | undefined;
     // With declared secrets: the session id the driver picks, and its
     // reserved session path, so no large tool result is saved to disk.
