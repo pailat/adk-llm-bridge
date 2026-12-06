@@ -89,6 +89,7 @@ import {
   claudeToolEnvValues,
   readClaudeToolEnvSource,
 } from "./claude-tool-env.js";
+import { McpEvidence } from "./mcp-evidence.js";
 import {
   checkMcpSecretsEnforceable,
   hasMcpSecrets,
@@ -1154,9 +1155,21 @@ export class ClaudeAgentSdkDriver {
     // Every event leaves through the run's scrubber, which holds the MCP
     // secrets the run read; it is cleared when the run ends.
     const scrubber = new SecretScrubber();
+    // Images leave tool results here, before scrubbing, so base64 never
+    // reaches `scrubDeep`; an artifact's `data` is exempt from it, because a
+    // short secret form can occur inside valid base64 and would corrupt it.
+    const evidence = new McpEvidence();
     try {
-      for await (const event of this.#run(request, scrubber)) {
-        yield scrubber.scrubDeep(event).value;
+      for await (const raw of this.#run(request, scrubber)) {
+        const event = raw.type === "completed" ? evidence.finish(raw) : raw;
+        for (const out of evidence.process(event)) {
+          if (out.type === "artifact") {
+            const { data, ...rest } = out;
+            yield { ...scrubber.scrubDeep(rest).value, data };
+          } else {
+            yield scrubber.scrubDeep(out).value;
+          }
+        }
       }
     } finally {
       scrubber.clear();

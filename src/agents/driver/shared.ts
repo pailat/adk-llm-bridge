@@ -338,6 +338,8 @@ export function bridgeEvent(
     case "started":
     case "completed":
     case "state_delta":
+    // Evidence is the driver's own: a child line cannot forge an artifact.
+    case "artifact":
       return "drop";
     case "output":
       if (typeof value.content !== "string") return notBridge;

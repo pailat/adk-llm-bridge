@@ -298,6 +298,7 @@ function normalizeCodexEvent(value: unknown): ExternalAgentEvent | undefined {
         metadata: {
           ...(itemType ? { itemType } : {}),
           builtin: true,
+          ...(itemType === "mcp_tool_call" ? codexMcpMetadata(item) : {}),
           ...(item.status === undefined ? {} : { status: item.status }),
           ...(item.exit_code === undefined ? {} : { exitCode: item.exit_code }),
           ...((item.error !== undefined ||
@@ -338,7 +339,11 @@ function normalizeCodexEvent(value: unknown): ExternalAgentEvent | undefined {
                 ? { query: item.query }
                 : undefined)),
       callId: stringValue(item.id),
-      metadata: { ...(itemType ? { itemType } : {}), builtin: true },
+      metadata: {
+        ...(itemType ? { itemType } : {}),
+        builtin: true,
+        ...(itemType === "mcp_tool_call" ? codexMcpMetadata(item) : {}),
+      },
       timestamp,
     };
   }

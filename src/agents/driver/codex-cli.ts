@@ -40,6 +40,7 @@ import { buildCodexEnv } from "./codex-run-env.js";
 import {
   type CodexSdkClientLike,
   type CodexSdkInput,
+  type CodexSdkThreadEvent,
   type CodexSdkThreadLike,
   runCodexTurn,
 } from "./codex-sdk.js";
@@ -49,6 +50,7 @@ import {
   validateLaunchConfig,
 } from "./launch.js";
 import { collectTail, type LineSource, readLines } from "./lines.js";
+import { McpEvidence } from "./mcp-evidence.js";
 import { SecretScrubber } from "./mcp-secrets.js";
 import {
   assertModelOption,
@@ -821,50 +823,60 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     ]);
     const toolStarts = new Map<string, number>();
     let toolCount = 0;
+    // `maxToolEvents` caps the events reported, not the evidence: the counts
+    // and the images are taken before the cap drops anything.
+    const evidence = new McpEvidence();
+    const capToolEvents = (
+      normalized: ExternalAgentEvent,
+      event: CodexSdkThreadEvent,
+    ): ExternalAgentEvent[] => {
+      if (normalized.type === "tool_call") {
+        if (toolCount >= this.#maxToolEvents) return [];
+        toolCount++;
+        if (normalized.callId) toolStarts.set(normalized.callId, Date.now());
+        normalized.metadata = {
+          ...normalized.metadata,
+          shortArgs: JSON.stringify(normalized.input)?.slice(0, 240),
+        };
+      }
+      if (normalized.type === "tool_result") {
+        const start = normalized.callId
+          ? toolStarts.get(normalized.callId)
+          : undefined;
+        if (start === undefined && toolCount >= this.#maxToolEvents) return [];
+        const lateCall =
+          start === undefined
+            ? normalizeCodexJsonlEvent({ ...event, type: "item.started" })
+            : undefined;
+        if (lateCall?.type === "tool_call") {
+          toolCount++;
+          lateCall.metadata = {
+            ...lateCall.metadata,
+            shortArgs: JSON.stringify(lateCall.input)?.slice(0, 240),
+          };
+        }
+        normalized.metadata = {
+          ...normalized.metadata,
+          ...(start === undefined ? {} : { durationMs: Date.now() - start }),
+        };
+        if (normalized.callId) toolStarts.delete(normalized.callId);
+        return lateCall?.type === "tool_call"
+          ? [lateCall, normalized]
+          : [normalized];
+      }
+      return [normalized];
+    };
     yield* runCodexTurn({
       request,
       open: () => ({ client, threadOptions: {} }),
       // The process keeps no thread: every run is a new `codex exec`.
       stateKey: undefined,
+      evidence,
       normalize: (event) => {
         const normalized = normalizeCodexTransportEvent(event);
         if (!normalized) return [];
-        if (normalized.type === "tool_call") {
-          if (toolCount >= this.#maxToolEvents) return [];
-          toolCount++;
-          if (normalized.callId) toolStarts.set(normalized.callId, Date.now());
-          normalized.metadata = {
-            ...normalized.metadata,
-            shortArgs: JSON.stringify(normalized.input)?.slice(0, 240),
-          };
-        }
-        if (normalized.type === "tool_result") {
-          const start = normalized.callId
-            ? toolStarts.get(normalized.callId)
-            : undefined;
-          if (start === undefined && toolCount >= this.#maxToolEvents)
-            return [];
-          const lateCall =
-            start === undefined
-              ? normalizeCodexJsonlEvent({ ...event, type: "item.started" })
-              : undefined;
-          if (lateCall?.type === "tool_call") {
-            toolCount++;
-            lateCall.metadata = {
-              ...lateCall.metadata,
-              shortArgs: JSON.stringify(lateCall.input)?.slice(0, 240),
-            };
-          }
-          normalized.metadata = {
-            ...normalized.metadata,
-            ...(start === undefined ? {} : { durationMs: Date.now() - start }),
-          };
-          if (normalized.callId) toolStarts.delete(normalized.callId);
-          return lateCall?.type === "tool_call"
-            ? [lateCall, normalized]
-            : [normalized];
-        }
-        return [normalized];
+        const [first, ...artifacts] = evidence.process(normalized);
+        return [...(first ? capToolEvents(first, event) : []), ...artifacts];
       },
       describeError: (error) => cliErrorEvent(error),
       endOnAbort: true,
