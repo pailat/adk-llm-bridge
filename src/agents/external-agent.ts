@@ -1846,8 +1846,17 @@ function withRunReport(
   if (!hasRunReport(completed) && exitCode === undefined && !scope) {
     return metadata;
   }
+  const modelCosts = Object.entries(completed.usage?.byModel ?? {}).flatMap(
+    ([model, usage]) =>
+      usage.totalCostUsd === undefined
+        ? []
+        : [[model, usage.totalCostUsd] as const],
+  );
   const report: ExternalAgentRunReport = {
     ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(modelCosts.length > 0
+      ? { costByModelUsd: Object.fromEntries(modelCosts) }
+      : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(scope ? { scope } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
@@ -1888,6 +1897,9 @@ function isDelegatedText(event: Event, agentName: string): boolean {
 function hasRunReport(completed: ExternalAgentCompletedEvent): boolean {
   return (
     completed.usage?.totalCostUsd !== undefined ||
+    Object.values(completed.usage?.byModel ?? {}).some(
+      (usage) => usage.totalCostUsd !== undefined,
+    ) ||
     completed.numTurns !== undefined ||
     Boolean(completed.sessionId)
   );

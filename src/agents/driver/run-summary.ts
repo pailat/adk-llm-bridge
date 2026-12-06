@@ -55,10 +55,7 @@ export function claudeResultSummary(
   const models = Object.keys(byModel);
   let usage: ExternalAgentUsage | undefined;
   if (models.length > 0) {
-    usage = sumUsage(Object.values(byModel));
-    if (models.length > 1) {
-      usage.byModel = byModel;
-    }
+    usage = { ...sumUsage(Object.values(byModel)), byModel };
   } else {
     usage = claudeSnakeUsage(record.usage);
   }

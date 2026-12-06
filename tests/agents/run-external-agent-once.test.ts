@@ -171,6 +171,56 @@ describe("runExternalAgentOnce", () => {
     });
   });
 
+  test("the run report retains each provider-reported model cost", async () => {
+    for (const modelUsage of [
+      { "claude-opus-5-5": { inputTokens: 10, costUSD: 0.18 } },
+      {
+        "claude-sonnet-5-5": { inputTokens: 10, costUSD: 0.18 },
+        "claude-haiku-5-5": { outputTokens: 4, costUSD: 0.01 },
+        "claude-opus-5-5": { inputTokens: 2 },
+      },
+    ]) {
+      const agent = scriptedAgent(async function* () {
+        yield success("sdk-acme-costs", "Acme report ready", {
+          total_cost_usd: 0.25,
+          modelUsage,
+        });
+      });
+      const parentContext = new InvocationContext({
+        invocationId: "inv-acme-costs",
+        agent,
+        session: {
+          id: "s-acme-costs",
+          appName: "acme",
+          userId: "user",
+          state: {},
+          events: [],
+          lastUpdateTime: 1,
+        },
+        pluginManager: new PluginManager(),
+      });
+      const result = await new AgentInvocationGateway({
+        resolveAgent: () => agent,
+      }).run({
+        agentName: agent.name,
+        input: { role: "user", parts: [{ text: "Summarize the Acme ledger" }] },
+        parentContext,
+      });
+      expect(result.usage.costUsd).toBe(0.25);
+      expect(
+        result.events.at(-1)?.customMetadata?.[EXTERNAL_AGENT_RUN_METADATA_KEY],
+      ).toMatchObject({
+        costUsd: 0.25,
+        costByModelUsd: Object.fromEntries(
+          Object.entries(modelUsage).flatMap(([model, usage]) =>
+            "costUSD" in usage ? [[model, usage.costUSD]] : [],
+          ),
+        ),
+        scope: "run",
+      });
+    }
+  });
+
   test("a session-total cost is reported with scope session, not summed by the gateway", async () => {
     const agent = scriptedAgent(oneTurn("sdk-acme-10", "again"));
     const outcome = await runExternalAgentOnce(agent, {
