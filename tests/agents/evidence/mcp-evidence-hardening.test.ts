@@ -63,6 +63,23 @@ describe("image block hardening", () => {
     expect(events).toHaveLength(1);
   });
 
+  test("an over-ceiling whitespace run is checked in linear time", () => {
+    const evidence = new McpEvidence();
+    const data = `A${" ".repeat(12 * 1024 * 1024)}!`;
+    const started = performance.now();
+    const events = evidence.process(result(block(data)));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(first(events)?.data).toBe(data);
+  });
+
+  test("an over-ceiling wrapped base64 string is still omitted", () => {
+    const evidence = new McpEvidence();
+    const line = `${"A".repeat(76)}\n`;
+    const data = `${line.repeat(Math.ceil((12 * 1024 * 1024) / 77))}AA==\n`;
+    const events = evidence.process(result(block(data)));
+    expect(first(events)).toMatchObject({ omitted: "size" });
+  });
+
   test("a long non-base64 string stays in the result", () => {
     const evidence = new McpEvidence();
     const data = "!".repeat(12 * 1024 * 1024);
@@ -153,4 +170,23 @@ describe("one counting point", () => {
     };
     expect(done.mcpToolCalls?.figma?.calls).toBe(1);
   });
+});
+
+test("calls without ids are paired within their own server", () => {
+  const evidence = new McpEvidence();
+  const event = (
+    type: "tool_call" | "tool_result",
+    server: string,
+  ): ExternalAgentEvent =>
+    ({
+      type,
+      name: `mcp__${server}__get_screenshot`,
+      ...(type === "tool_call" ? { input: {} } : { result: { content: [] } }),
+      metadata: { mcp: { server, tool: "get_screenshot" } },
+    }) as ExternalAgentEvent;
+  evidence.process(event("tool_call", "acme_a"));
+  evidence.process(event("tool_result", "acme_b"));
+  const counts = completedOf(evidence).mcpToolCalls;
+  expect(counts?.acme_a?.calls).toBe(1);
+  expect(counts?.acme_b?.calls).toBe(1);
 });

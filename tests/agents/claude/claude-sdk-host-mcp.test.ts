@@ -1831,6 +1831,14 @@ describe("a declared secret keeps the transcript off disk", () => {
       expect(allowed).not.toContain("mcp__acme_all");
     });
 
+    test("ask without requestPermission approves like read-only", () => {
+      const allowed =
+        optionsFor({ permissions: { mode: "ask" } }).allowedTools ?? [];
+      expect(allowed).toContain("mcp__acme_design__get_screenshot");
+      expect(allowed).not.toContain("mcp__acme_write__put_file");
+      expect(allowed).not.toContain("mcp__acme_all");
+    });
+
     test("with requestPermission the host decides", () => {
       const allowed =
         optionsFor({ requestPermission: async () => ({ behavior: "allow" }) })

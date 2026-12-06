@@ -3365,14 +3365,17 @@ function nonEmpty<T>(items: T[]): T[] | undefined {
 /**
  * `allowedTools` rules for the declared MCP servers of a run nobody can be
  * asked about: `mcp__<server>__<tool>` per listed tool, `mcp__<server>` for a
- * server without a `tools` list. Under a read-only policy (also when none is
- * set) only the listed tools {@link readOnlyMcpToolAllowed} accepts.
+ * server without a `tools` list. Under a read-only or `ask` policy (also when
+ * none is set) only the listed tools {@link readOnlyMcpToolAllowed} accepts.
  */
 function declaredMcpAllowRules(
   declared: readonly ExternalAgentMcpServerGrant[],
   policy: ExternalAgentPermissionPolicy | undefined,
 ): string[] {
-  const readOnly = (policy?.mode ?? "read-only") === "read-only";
+  // Without a callback nobody can answer an `ask`, so it gets what
+  // read-only gets: the listed tools of servers attested read-only.
+  const mode = policy?.mode ?? "read-only";
+  const readOnly = mode === "read-only" || mode === "ask";
   const effective: ExternalAgentPermissionPolicy = { mode: "read-only" };
   return declared.flatMap((server) => {
     if (server.tools === undefined) {

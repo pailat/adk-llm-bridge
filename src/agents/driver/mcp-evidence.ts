@@ -22,7 +22,6 @@ const IMAGE_MIME_TYPES = new Set([
 ]);
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 /** Base64 with the whitespace a producer may wrap it in; tested in place. */
-const BASE64_WRAPPED = /^[A-Za-z0-9+/\s]*={0,2}\s*$/;
 /**
  * The longest raw `data` string looked at: the base64 of the size cap, plus
  * slack for line breaks. A longer string is never copied or stripped.
@@ -52,7 +51,7 @@ export class McpEvidence {
   /** Events this instance returned: processing one again is a no-op. */
   readonly #seen = new WeakSet<object>();
   /** Calls without an id that no result has closed yet. */
-  #anonymousOpen = 0;
+  readonly #anonymousOpen = new Map<string, number>();
   #images = 0;
   #warned = false;
 
@@ -134,13 +133,15 @@ export class McpEvidence {
     if (event.callId) {
       counts = !this.#counted.has(event.callId);
       this.#counted.add(event.callId);
-    } else if (result && this.#anonymousOpen > 0) {
-      // The result of an anonymous call already counted.
-      this.#anonymousOpen--;
-      counts = false;
     } else {
-      counts = true;
-      if (!result) this.#anonymousOpen++;
+      const open = this.#anonymousOpen.get(mcp.server) ?? 0;
+      // The result of an anonymous call of the same server already counted.
+      counts = !(result && open > 0);
+      if (result && open > 0) {
+        this.#anonymousOpen.set(mcp.server, open - 1);
+      } else if (!result) {
+        this.#anonymousOpen.set(mcp.server, open + 1);
+      }
     }
     if (counts) {
       entry.calls++;
@@ -223,7 +224,7 @@ export class McpEvidence {
     if (dataRaw.length > MAX_RAW_DATA_CHARS) {
       // Over the ceiling: no copy, and only base64 is dropped from the
       // result; any other string is left as it is.
-      if (!BASE64_WRAPPED.test(dataRaw)) return undefined;
+      if (!isWrappedBase64(dataRaw)) return undefined;
       const bytes = Math.floor((dataRaw.length * 3) / 4);
       this.#warnOmitted(
         `an image of about ${bytes} bytes is over the size cap`,
@@ -288,4 +289,33 @@ function failed(event: {
   // An MCP result can report its own failure on a completed item.
   const result = asRecord(event.result);
   return result.is_error === true || result.isError === true;
+}
+
+/**
+ * Whether `value` is base64 that may be wrapped in whitespace, checked in one
+ * pass: a regular expression backtracks on long whitespace runs.
+ */
+function isWrappedBase64(value: string): boolean {
+  let padding = 0;
+  let symbols = 0;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) {
+      continue;
+    }
+    if (code === 0x3d) {
+      padding++;
+      if (padding > 2) return false;
+      continue;
+    }
+    const symbol =
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x2b ||
+      code === 0x2f;
+    if (!symbol || padding > 0) return false;
+    symbols++;
+  }
+  return symbols > 0;
 }

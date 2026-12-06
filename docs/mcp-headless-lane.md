@@ -431,8 +431,8 @@ a declared server's tools would be denied (Claude Code answers
 `CLAUDE_PERMISSION_DENIED`). `ClaudeAgentSdkDriver` therefore adds the
 declared servers' tools to `allowedTools`: `mcp__<server>__<tool>` for each
 listed tool, `mcp__<server>` for a server without a `tools` list. Under a
-`read-only` policy only the listed tools of servers with `readOnly: true` are
-added. With a `requestPermission` callback the host decides, as before. The
+`read-only` or `ask` policy, or no policy, only the listed tools of servers
+with `readOnly: true` are added. With a `requestPermission` callback the host decides, as before. The
 `PreToolUse` hook still denies the tools of undeclared servers and tools a
 declared server does not list. The Codex drivers do the same with
 `default_tools_approval_mode = "approve"`, since `codex exec` cancels any MCP
