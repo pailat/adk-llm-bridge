@@ -1079,7 +1079,7 @@ function cliTurnInput(input: CodexSdkInput): {
  * exit each stderr line becomes a non-recoverable `error`; after exit 0 they
  * are only logged. A non-zero exit that reported no error yields a
  * `CODEX_CLI_EXIT` error. The process is killed when the consumer stops
- * reading.
+ * reading or when Codex reports that its code-mode host failed to open.
  */
 async function* readCodexCliEvents(
   child: CodexCliSubprocess,
@@ -1093,14 +1093,29 @@ async function* readCodexCliEvents(
     const stderrLines: string[] = [];
     let errored = false;
     let usage: ExternalAgentUsage | undefined;
-    const stderrPromise = child.stderr
-      ? collectTail(child.stderr, stderrLines)
-      : Promise.resolve();
+    let hostFailure: string | undefined;
+    const stderrPromise = collectTail(
+      child.stderr,
+      stderrLines,
+      undefined,
+      (line) => {
+        if (hostFailure === undefined && isCodeModeHostOpeningFailure(line)) {
+          hostFailure = line;
+          // Unblock the stdout reader without waiting for Codex to end its turn.
+          supervisor.release();
+        }
+      },
+    );
+    // If stdout ends the run early, stderr can still be draining.
+    stderrPromise.catch(() => {});
 
     if (child.stdout) {
       for await (const line of readLines(child.stdout)) {
         if (signal?.aborted) {
           return;
+        }
+        if (hostFailure !== undefined) {
+          break;
         }
         if (line.trim().length === 0) {
           continue;
@@ -1122,13 +1137,36 @@ async function* readCodexCliEvents(
           continue;
         }
         if (event.type === "error") {
+          if (isCodeModeHostOpeningFailure(event.message)) {
+            hostFailure = event.message;
+            break;
+          }
           errored = true;
         }
         yield parsed.value as Record<string, unknown>;
       }
     }
-    await stderrPromise;
+    if (hostFailure === undefined) {
+      await stderrPromise;
+    }
     if (signal?.aborted) {
+      return;
+    }
+    if (hostFailure !== undefined) {
+      supervisor.release();
+      yield bridge({
+        type: "error",
+        code: "CODEX_TOOL_HOST_FAILURE",
+        message: hostFailure,
+        recoverable: false,
+        timestamp: Date.now(),
+      });
+      yield bridge({
+        type: "completed",
+        exitCode: 1,
+        ...(usage ? { usage } : {}),
+        timestamp: Date.now(),
+      });
       return;
     }
 
@@ -1190,6 +1228,14 @@ async function* readCodexCliEvents(
   } finally {
     supervisor.release();
   }
+}
+
+// Match Codex's own gRPC startup diagnostic on its diagnostic channels.
+// Tool output and assistant text can contain the same words.
+function isCodeModeHostOpeningFailure(message: string): boolean {
+  return /\bgrpc code-mode (?:host timed out waiting for session opening response\b|session opening failed:)/i.test(
+    message,
+  );
 }
 
 function isIgnorableCodexStderr(line: string): boolean {

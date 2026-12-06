@@ -123,3 +123,53 @@ test("standalone tool-host failures have a distinct code", () => {
     ),
   ).toMatchObject({ type: "error", code: "CODEX_TOOL_HOST_FAILURE" });
 });
+
+for (const stream of ["stdout", "stderr"] as const) {
+  test(`a Codex tool-host failure on ${stream} stops a running child`, async () => {
+    const message =
+      "gRPC code-mode host timed out waiting for session opening response";
+    const signal = AbortSignal.timeout(1000);
+    const exited = Promise.withResolvers<number>();
+    const kills: string[] = [];
+    async function* stdout() {
+      yield '{"type":"thread.started","thread_id":"acme-thread"}\n';
+      if (stream === "stdout") {
+        yield `${JSON.stringify({ type: "error", message })}\n`;
+      }
+      await exited.promise;
+    }
+    const driver = new CodexCliDriver({
+      spawn: (_command, args) =>
+        args.includes("mcp")
+          ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+          : {
+              stdout: stdout(),
+              stderr: stream === "stderr" ? [`${message}\n`] : [],
+              exited: exited.promise,
+              kill: (killSignal) => {
+                kills.push(killSignal ?? "");
+                exited.resolve(143);
+              },
+            },
+    });
+    const events = await Array.fromAsync(
+      driver.run({
+        provider: CODEX_PROVIDER,
+        context: { input: "Acme fixture" } as unknown as InvocationContext,
+        instruction: "Acme fixture",
+        abortSignal: signal,
+      }),
+    );
+    expect(signal.aborted).toBe(false);
+    expect(kills).toEqual(["SIGTERM"]);
+    expect(events.slice(-2)).toMatchObject([
+      {
+        type: "error",
+        code: "CODEX_TOOL_HOST_FAILURE",
+        message,
+        recoverable: false,
+      },
+      { type: "completed", exitCode: 1 },
+    ]);
+  });
+}
