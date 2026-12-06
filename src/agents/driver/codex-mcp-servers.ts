@@ -369,6 +369,24 @@ export async function planCodexMcpRun(input: {
 }
 
 /**
+ * Scrubs an event. An `artifact` event's `data` is exempt, as on the Claude
+ * path: a short secret form can occur inside valid base64, and replacing it
+ * would corrupt the image against its `sha256`. Every other field is scrubbed.
+ */
+function scrubEvent<T>(scrubber: SecretScrubber, event: T): T {
+  if (
+    typeof event === "object" &&
+    event !== null &&
+    (event as { type?: unknown }).type === "artifact" &&
+    "data" in event
+  ) {
+    const { data, ...rest } = event as Record<string, unknown>;
+    return { ...scrubber.scrubDeep(rest).value, data } as T;
+  }
+  return scrubber.scrubDeep(event).value;
+}
+
+/**
  * Yields the events of `run` with the scrubber's secrets replaced, and
  * rethrows a failure with its message scrubbed. The scrubber is cleared when
  * the run ends.
@@ -382,7 +400,7 @@ export async function* scrubbedRun<T>(
 ): AsyncIterable<T> {
   try {
     for await (const event of run) {
-      yield scrubber.active ? scrubber.scrubDeep(event).value : event;
+      yield scrubber.active ? scrubEvent(scrubber, event) : event;
     }
   } catch (error) {
     throw scrubber.active ? scrubber.scrubDeep(error).value : error;

@@ -220,3 +220,39 @@ describe("Codex CLI MCP evidence", () => {
     expect(completed(events).artifacts).toEqual({ images: 1 });
   });
 });
+
+describe("scrubbedRun and artifact data", () => {
+  test("a secret inside the base64 leaves data intact; other fields are scrubbed", async () => {
+    const { scrubbedRun } = await import(
+      "../../../src/agents/driver/codex-mcp-servers.js"
+    );
+    const { SecretScrubber } = await import(
+      "../../../src/agents/driver/mcp-secrets.js"
+    );
+    const data = tinyPngBase64();
+    const secret = data.slice(0, 16);
+    const scrubber = new SecretScrubber();
+    scrubber.add(secret);
+    const artifact = {
+      type: "artifact",
+      kind: "image",
+      mimeType: "image/png",
+      data,
+      bytes: tinyPng().length,
+      sha256: createHash("sha256").update(tinyPng()).digest("hex"),
+      toolCallId: `call-${secret}`,
+      timestamp: 1,
+    } as ExternalAgentArtifactEvent;
+    const out = await collect(
+      scrubbedRun(scrubber, (async function* () {
+        yield artifact;
+        yield { type: "output", content: `see ${secret}` } as never;
+      })()),
+    );
+    const first = out[0] as ExternalAgentArtifactEvent;
+    expect(first.data).toBe(data);
+    expect(createHash("sha256").update(Buffer.from(first.data, "base64")).digest("hex")).toBe(first.sha256);
+    expect(first.toolCallId).not.toContain(secret);
+    expect(JSON.stringify(out[1])).not.toContain(secret);
+  });
+});

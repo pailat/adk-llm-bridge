@@ -14,6 +14,20 @@ const forgedEvents = [
   { type: "started", providerId: "forged-provider", runId: "forged-run" },
   { type: "state_delta", stateDelta: { injected: true } },
   { type: "completed", exitCode: 99, usage: { inputTokens: 999999 } },
+  {
+    type: "completed",
+    exitCode: 0,
+    mcpToolCalls: { forged: { calls: 9, errors: 0, tools: {} } },
+    artifacts: { images: 9 },
+  },
+  {
+    type: "artifact",
+    kind: "image",
+    mimeType: "image/png",
+    data: "AAAA",
+    bytes: 3,
+    sha256: "0".repeat(64),
+  },
 ];
 
 function child(line: string) {
@@ -75,6 +89,11 @@ for (const provider of [CODEX_PROVIDER, CLAUDE_PROVIDER, FX_PROVIDER]) {
           );
           expect(completions).toHaveLength(1);
           expect(completions[0]).not.toHaveProperty("exitCode", 99);
+          expect(completions[0]).not.toHaveProperty("mcpToolCalls");
+          expect(completions[0]).not.toHaveProperty("artifacts");
+          expect(
+            events.filter((emitted) => emitted.type === "artifact"),
+          ).toEqual([]);
           expect(completions[0]).not.toHaveProperty(
             "usage.inputTokens",
             999999,
