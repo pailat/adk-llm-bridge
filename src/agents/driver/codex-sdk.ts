@@ -41,6 +41,7 @@ import {
   codexStateKey,
   prepareCodexTurn,
 } from "./codex-session.js";
+import { McpEvidence } from "./mcp-evidence.js";
 import {
   assertModelOption,
   assertNoCodexConfigModelOverride,
@@ -888,6 +889,11 @@ export interface CodexTurnOptions {
   outputSchema?: Record<string, unknown>;
   /** Maps one stream event to bridge events (see the message mapper). */
   normalize: (event: CodexSdkThreadEvent) => ExternalAgentEvent[];
+  /**
+   * The run's MCP evidence. A transport that drops tool events (a cap) calls
+   * it first, so the counts stay real; the default is a new one.
+   */
+  evidence?: McpEvidence;
   /** Turns a thrown error into the one `error` event of the run. */
   describeError: (error: unknown) => ExternalAgentEvent;
   /**
@@ -920,7 +926,10 @@ export interface CodexTurnOptions {
 export async function* runCodexTurn(
   options: CodexTurnOptions,
 ): AsyncGenerator<ExternalAgentEvent> {
-  const { request, normalize } = options;
+  const { request } = options;
+  const evidence = options.evidence ?? new McpEvidence();
+  const normalize = (event: CodexSdkThreadEvent): ExternalAgentEvent[] =>
+    options.normalize(event).flatMap((out) => evidence.process(out));
   const signal = resolveAbortSignal(request);
   const endedByAbort = () => options.endOnAbort === true && signal?.aborted;
   let completed = false;
@@ -992,7 +1001,7 @@ export async function* runCodexTurn(
       }
       for (const normalized of normalize(current)) {
         if (normalized.type === "completed") {
-          terminalEvent = normalized;
+          terminalEvent = evidence.finish(normalized);
           break stream;
         }
         yield normalized;
@@ -1036,7 +1045,11 @@ export async function* runCodexTurn(
 
   if (!completed) {
     yield withKeptThread(
-      { type: "completed", exitCode: failed ? 1 : 0, timestamp: Date.now() },
+      evidence.finish({
+        type: "completed",
+        exitCode: failed ? 1 : 0,
+        timestamp: Date.now(),
+      }),
       tracker?.kept,
     );
   }

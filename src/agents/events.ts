@@ -4,6 +4,7 @@ export type ExternalAgentEvent =
   | ExternalAgentOutputEvent
   | ExternalAgentToolCallEvent
   | ExternalAgentToolResultEvent
+  | ExternalAgentArtifactEvent
   | ExternalAgentErrorEvent
   | ExternalAgentStateDeltaEvent
   | ExternalAgentCompletedEvent;
@@ -75,6 +76,15 @@ export interface ExternalAgentRunReport {
   costUsd?: number;
   /** Provider-reported USD amounts keyed by billed model; see `scope`. */
   costByModelUsd?: Record<string, number>;
+  /**
+   * MCP tool calls of the run by server, from the `tool_call` and
+   * `tool_result` events that carry `metadata.mcp`. Absent when the run made
+   * none. Counts are of real calls: a driver's `maxToolEvents` cap (Codex
+   * CLI) drops events from the stream but not from these counts.
+   */
+  mcpToolCalls?: Record<string, ExternalAgentMcpServerCalls>;
+  /** Evidence the run returned, see {@link ExternalAgentArtifactEvent}. Absent when none. */
+  artifacts?: ExternalAgentArtifactCounts;
   /** `numTurns` of the run. */
   turns?: number;
   /** `usage.scope` of the run, when the driver reported it. */
@@ -83,6 +93,22 @@ export interface ExternalAgentRunReport {
   exitCode?: number;
   /** `sessionId` of the run's `completed` event, when the driver set one. */
   sessionId?: string;
+}
+
+/** MCP tool calls of one server in one run. */
+export interface ExternalAgentMcpServerCalls {
+  /** Calls the runtime made to this server. */
+  calls: number;
+  /** Calls that ended in an error. */
+  errors: number;
+  /** Calls by tool name. */
+  tools: Record<string, number>;
+}
+
+/** How many artifacts a run produced, by kind. */
+export interface ExternalAgentArtifactCounts {
+  /** Image artifacts emitted (not the omitted ones). */
+  images: number;
 }
 
 /**
@@ -198,6 +224,55 @@ export interface ExternalAgentToolResultEvent {
    * is under {@link EXTERNAL_AGENT_CHILD_METADATA_KEY} only.
    */
   metadata?: Record<string, unknown>;
+  /** Epoch milliseconds when the event was produced. */
+  timestamp?: number;
+}
+
+/** Largest decoded size of one image artifact; a larger image is omitted. */
+export const EXTERNAL_AGENT_ARTIFACT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** Most image artifacts one run emits; later images are omitted. */
+export const EXTERNAL_AGENT_ARTIFACT_MAX_IMAGES = 32;
+
+/** Key of the artifact's description in the `customMetadata` of its ADK event. */
+export const EXTERNAL_AGENT_ARTIFACT_METADATA_KEY = "externalAgentArtifact";
+
+/**
+ * An image a tool returned, taken out of its `tool_result`.
+ *
+ * @remarks
+ * Drivers read image blocks from tool results (MCP `{ type: "image", data,
+ * mimeType }` and Anthropic `{ type: "image", source: { type: "base64",
+ * media_type, data } }`), emit one artifact per image right after the result,
+ * and replace the image in the result with a reference
+ * `{ type: "image", artifact: <sha256>, mimeType, bytes }` so the base64 is
+ * not carried twice. Only `image/png`, `image/jpeg`, `image/webp` and
+ * `image/gif` with valid base64 are taken; anything else stays in the result
+ * unchanged. An image over {@link EXTERNAL_AGENT_ARTIFACT_MAX_BYTES} or past
+ * {@link EXTERNAL_AGENT_ARTIFACT_MAX_IMAGES} in one run gets no artifact and
+ * its reference carries `omitted: "size"` or `omitted: "count"` (no
+ * `artifact`), with one warning per run. The run's secret scrubber does not
+ * touch `data`.
+ *
+ * `ExternalAgent` surfaces it as an ADK event with an `inlineData` part and
+ * `customMetadata.externalAgentArtifact` (everything but `data`).
+ */
+export interface ExternalAgentArtifactEvent {
+  type: "artifact";
+  /** What the artifact is. */
+  kind: "image";
+  /** `image/png`, `image/jpeg`, `image/webp` or `image/gif`. */
+  mimeType: string;
+  /** The image bytes, base64. */
+  data: string;
+  /** Decoded size in bytes. */
+  bytes: number;
+  /** Hex SHA-256 of the decoded bytes; the `artifact` of the reference in the result. */
+  sha256: string;
+  /** `callId` of the tool call that returned it. */
+  toolCallId?: string;
+  /** The tool that returned it; `server` is set for an MCP tool. */
+  source: { server?: string; tool: string };
   /** Epoch milliseconds when the event was produced. */
   timestamp?: number;
 }
@@ -318,6 +393,10 @@ export interface ExternalAgentCompletedEvent {
    * (for example a Claude SDK run with an MCP server secret).
    */
   sessionId?: string;
+  /** MCP tool calls of the run by server; see {@link ExternalAgentRunReport.mcpToolCalls}. */
+  mcpToolCalls?: Record<string, ExternalAgentMcpServerCalls>;
+  /** Artifacts the run emitted; see {@link ExternalAgentRunReport.artifacts}. */
+  artifacts?: ExternalAgentArtifactCounts;
   /** Epoch milliseconds when the event was produced. */
   timestamp?: number;
 }
@@ -391,6 +470,7 @@ export function isExternalAgentEvent(
     type === "output" ||
     type === "tool_call" ||
     type === "tool_result" ||
+    type === "artifact" ||
     type === "error" ||
     type === "state_delta" ||
     type === "completed"

@@ -47,6 +47,7 @@ import {
   toolResponseTitle,
 } from "./event-titles.js";
 import {
+  EXTERNAL_AGENT_ARTIFACT_METADATA_KEY,
   EXTERNAL_AGENT_CONFIRMATION_UNUSED,
   EXTERNAL_AGENT_ERROR,
   EXTERNAL_AGENT_MODEL_METADATA_KEY,
@@ -1474,6 +1475,32 @@ export class ExternalAgent extends BaseAgent<ExternalAgentConfig> {
           customMetadata: metadataForExternalEvent(this.name, event),
           timestamp: event.timestamp,
         });
+      case "artifact":
+        return createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          branch: context.branch,
+          // The image rides as `inlineData`; the rest is in customMetadata,
+          // so a host can list the evidence without reading the bytes.
+          content: {
+            role: "model",
+            parts: [
+              { inlineData: { mimeType: event.mimeType, data: event.data } },
+            ],
+          },
+          customMetadata: {
+            ...metadataForExternalEvent(this.name, event),
+            [EXTERNAL_AGENT_ARTIFACT_METADATA_KEY]: {
+              kind: event.kind,
+              mimeType: event.mimeType,
+              bytes: event.bytes,
+              sha256: event.sha256,
+              ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+              source: event.source,
+            },
+          },
+          timestamp: event.timestamp,
+        });
       case "state_delta":
         return createEvent({
           invocationId: context.invocationId,
@@ -1857,6 +1884,8 @@ function withRunReport(
     ...(modelCosts.length > 0
       ? { costByModelUsd: Object.fromEntries(modelCosts) }
       : {}),
+    ...(completed.mcpToolCalls ? { mcpToolCalls: completed.mcpToolCalls } : {}),
+    ...(completed.artifacts ? { artifacts: completed.artifacts } : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(scope ? { scope } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
@@ -1901,6 +1930,8 @@ function hasRunReport(completed: ExternalAgentCompletedEvent): boolean {
       (usage) => usage.totalCostUsd !== undefined,
     ) ||
     completed.numTurns !== undefined ||
+    completed.mcpToolCalls !== undefined ||
+    completed.artifacts !== undefined ||
     Boolean(completed.sessionId)
   );
 }
@@ -1927,6 +1958,8 @@ function readableExternalEventTitle(
       return toolCallTitle(agentName, event.name, event.input);
     case "tool_result":
       return toolResponseTitle(agentName, event.name, event.result);
+    case "artifact":
+      return `${agentName}: ${event.source.tool} ${event.kind}`;
     case "state_delta":
       return `${agentName}: state update`;
     case "started":

@@ -1414,6 +1414,39 @@ the result carries `metadata.durationMs`. Tool spans carry
 same `metadata.mcp` to `mcp_tool_call` items. No server config is ever on an
 event or span.
 
+#### MCP call counts and image artifacts
+
+The Claude Agent SDK driver and both Codex drivers (SDK and CLI) report the
+run's MCP calls per server in `customMetadata.externalAgentRun.mcpToolCalls`
+(`{ [server]: { calls, errors, tools: { [tool]: n } } }`, absent when the run
+made no MCP call), counted from the `tool_call` and `tool_result` events with
+`metadata.mcp`. The Codex CLI driver's `maxToolEvents` cap drops events from
+the stream but not from these counts. The Claude CLI driver does not set
+`metadata.mcp` and reports neither.
+
+An image in a tool result (an MCP `{ type: "image", data, mimeType }` block, an
+Anthropic `{ type: "image", source: { type: "base64", media_type, data } }`
+block, or the same inside a Codex `mcp_tool_call` `result.content`) becomes an
+`artifact` event right after its `tool_result`:
+`{ type: "artifact", kind: "image", mimeType, data, bytes, sha256, toolCallId,
+source: { server?, tool } }`. In the `tool_result`, the image is replaced by
+`{ type: "image", artifact: <sha256>, mimeType, bytes }`, so the base64 is not
+carried twice. Only `image/png`, `image/jpeg`, `image/webp` and `image/gif`
+with valid base64 are taken; any other image block stays as it was. An image
+over 8 MiB decoded, or past 32 images in a run, gets no artifact: its
+reference has `omitted: "size"` or `omitted: "count"` and no `artifact`, and
+one `EXTERNAL_AGENT_ARTIFACT_OMITTED` warning is logged per run.
+`externalAgentRun.artifacts` is `{ images }`, the number emitted. The secret
+scrubber leaves an artifact's `data` alone (a short secret form can occur in
+valid base64), so a secret drawn in a screenshot is not redacted.
+
+`ExternalAgent` turns an `artifact` event into an ADK event with one
+`inlineData` part (`mimeType`, base64 `data`) and
+`customMetadata.externalAgentArtifact` (`kind`, `mimeType`, `bytes`, `sha256`,
+`toolCallId`, `source`): a host that only lists evidence reads the metadata
+and never the bytes. A child process cannot print an `artifact` line; it is
+dropped.
+
 A child process may print a stdout line that is already shaped like a bridge
 event (`output`, `tool_call`, `tool_result`). Its `metadata` object is kept
 under `metadata.childMetadata` and reaches the ADK event as
