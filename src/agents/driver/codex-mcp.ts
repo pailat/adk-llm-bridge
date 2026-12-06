@@ -20,7 +20,8 @@ import type { ExternalAgentPermissionPolicy } from "../permissions/schema.js";
 import { type LineSource, readAll } from "./lines.js";
 import {
   batchCommandRefusal,
-  type ExternalAgentPolicyError,
+  EXTERNAL_AGENT_MCP_SERVER_INVALID,
+  ExternalAgentPolicyError,
   isCommandNotFound,
   networkUnenforceable,
 } from "./policy-errors.js";
@@ -201,6 +202,12 @@ export async function codexMcpDisableOverrides(
     lister?: CodexMcpLister;
     /** Servers configured by the driver (for example its `config.mcp_servers`). */
     configuredNames?: readonly string[];
+    /**
+     * Servers the host declares in the driver's `mcpServers`. They are never
+     * disabled, and a host-config server of the same name is refused: Codex
+     * merges config tables, so the two would mix.
+     */
+    declaredNames?: readonly string[];
     allowUnenforcedNetwork: boolean;
     runtime: string;
     /** Reported instead of the refusal when the Codex binary is missing. */
@@ -243,6 +250,17 @@ export async function codexMcpDisableOverrides(
       `${options.runtime} could not list its MCP servers (${reason}); running anyway because allowUnenforcedNetwork is set.`,
     );
     return { overrides: featureOverrides };
+  }
+  const clash = (options.declaredNames ?? []).find((name) =>
+    listed.includes(name),
+  );
+  if (clash !== undefined) {
+    return {
+      refusal: new ExternalAgentPolicyError(
+        EXTERNAL_AGENT_MCP_SERVER_INVALID,
+        `${options.runtime}: the declared MCP server ${JSON.stringify(clash)} has the name of a server in the Codex host config, and Codex would merge the two. Rename the declared server.`,
+      ),
+    };
   }
   const names = [...new Set([...listed, ...(options.configuredNames ?? [])])];
   const unsafe = names.filter((name) => !SAFE_SERVER_NAME.test(name));

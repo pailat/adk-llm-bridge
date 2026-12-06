@@ -1252,10 +1252,61 @@ const agent = new ClaudeAgent({
 });
 ```
 
-`mcpServers` and the value types are `@experimental`. Other drivers have no
-`mcpServers` option in 0.7.0; passing one throws
-`EXTERNAL_AGENT_OPTION_UNKNOWN` with a hint that it is supported only by
-`ClaudeAgentSdkDriver`.
+`mcpServers` and the value types are `@experimental`. `CodexCliDriver` and
+`CodexSdkDriver` take them too ([Codex](#codex-mcp-servers)); the other
+drivers have no `mcpServers` option, and passing one throws
+`EXTERNAL_AGENT_OPTION_UNKNOWN`.
+
+### Codex MCP servers
+
+`CodexCliDriver` and `CodexSdkDriver` accept `mcpServers` and
+`requiredMcpServers`, checked at construction with the same rules (names,
+URL grammar, secret literals, at most 16 servers, no `__`). `selectMcpServers`
+works for them as for Claude. What differs:
+
+- `type: "sse"` is refused (`EXTERNAL_AGENT_MCP_SERVER_INVALID`): Codex has no
+  SSE transport. `requiredMcpServers` must name a declared server. The SDK
+  driver also refuses a name set in both `mcpServers` and
+  `config.mcp_servers`, and a prebuilt `sdk` client.
+- Each server becomes config overrides (`-c key=value` for the CLI,
+  `configOverrides` for the SDK), never a secret:
+
+  | Declared | Codex config |
+  | --- | --- |
+  | stdio `command`, `args` | `mcp_servers.<n>.command`, `.args` (real paths, after the stdio checks) |
+  | stdio public `env` | `.env` |
+  | stdio secret `env` | `.env_vars` (names only); the value is in the Codex process env |
+  | http `url` | `.url` |
+  | `Authorization` secret with prefix `"Bearer "` | `.bearer_token_env_var = "ADK_BRIDGE_MCP_<NAME>_TOKEN"` |
+  | other secret header | `.env_http_headers` -> `ADK_BRIDGE_MCP_<NAME>_HEADER_<n>` |
+  | public header | `.http_headers` |
+  | `tools`, `timeoutMs` | `.enabled_tools`, `.tool_timeout_sec` |
+  | `requiredMcpServers` | `.required = true` |
+
+- Secrets are read when the run starts (after the other checks), added to
+  the run's scrubber, and set only in the Codex process environment. The agent's
+  shell does not inherit them: the run sets
+  `shell_environment_policy.exclude` to `ADK_BRIDGE_MCP_*` and any stdio
+  secret env name (and `shell_environment_policy` is a pinned config key for
+  the CLI's `args`). Events and thrown errors are scrubbed like Claude's. The
+  secret refusal rules of [When a secret is refused](#when-a-secret-is-refused)
+  apply with the Codex shell counted as offered; it counts as sandboxed
+  (the macOS exemption) unless the policy is `full-access`. That
+  exemption was measured for Claude Code's sandbox, and is assumed, not
+  measured, for Codex's: use `{ resolve }` and a run with no shell
+  access to the host process if that matters to you.
+- Network: declared servers are never disabled by the network policy, while
+  host-config servers that are not declared still are. An http server off
+  loopback needs `allowNetwork: true`
+  (`EXTERNAL_AGENT_MCP_SERVER_NETWORK_REQUIRED`); loopback http does not.
+  While the network is off, a host-config server with a declared name is
+  refused (Codex merges config tables). With `allowNetwork: true` the host
+  config is not listed, so keep declared names distinct from it.
+- Codex runs MCP tools outside its sandbox and the bridge cannot gate single
+  calls, so a `read-only` policy takes only servers with `readOnly: true`
+  and a `tools` list; use `tools` (`enabled_tools`) to narrow a server.
+- The token is read once per run. The host owns OAuth: its `resolve` returns
+  a current access token, and a token that expires mid-run is not refreshed.
 
 ### Server options
 

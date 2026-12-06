@@ -16,12 +16,20 @@ import type { ExternalAgentPermissionPolicy } from "../permissions/schema.js";
 import { CODEX_PROVIDER } from "../provider/codex.js";
 import type { AgentRuntimeCapabilities } from "../runtime/capabilities.js";
 import { classifyRecoverable } from "../runtime/error-classification.js";
+import type { ClaudeMcpServer } from "./claude-mcp-servers.js";
 import {
   type CodexMcpLister,
   codexApprovalsReviewerOverrides,
   codexMcpDisableOverrides,
   listCodexMcpServers,
 } from "./codex-mcp.js";
+import {
+  type CheckedCodexMcpServers,
+  type CodexMcpRunPlan,
+  checkCodexMcpOptions,
+  planCodexMcpRun,
+  scrubbedRun,
+} from "./codex-mcp-servers.js";
 import {
   codexBridgeEnvelope,
   normalizeCodexJsonlEvent,
@@ -41,6 +49,7 @@ import {
   validateLaunchConfig,
 } from "./launch.js";
 import { collectTail, type LineSource, readLines } from "./lines.js";
+import { SecretScrubber } from "./mcp-secrets.js";
 import {
   assertModelOption,
   assertNoModelOverride,
@@ -130,6 +139,7 @@ const CODEX_CLI_PINNED_FLAGS: PinnedFlags = {
     "web_search",
     "tools",
     "mcp_servers",
+    "shell_environment_policy",
     "features",
     "agents",
     "profile",
@@ -497,6 +507,30 @@ export interface CodexCliDriverConfig {
    * run's environment and working directory.
    */
   listMcpServers?: CodexMcpLister;
+  /**
+   * MCP servers the run's Codex process loads, by name: the same shapes and
+   * checks as `ClaudeAgentSdkDriver`'s `mcpServers`, except that `sse` is
+   * refused (Codex has no SSE transport). Each becomes `-c
+   * mcp_servers.<name>.*` overrides: `command`, `args`, `env` and `env_vars`
+   * (stdio), or `url`, `http_headers`, `env_http_headers` and
+   * `bearer_token_env_var` (http), plus `enabled_tools` (from `tools`) and
+   * `tool_timeout_sec` (from `timeoutMs`).
+   *
+   * Declared servers are not turned off by the network policy; host-config
+   * servers that are not declared still are. An http server off loopback
+   * needs `allowNetwork: true` (`EXTERNAL_AGENT_MCP_SERVER_NETWORK_REQUIRED`).
+   * Secrets (`{ resolve }`, `{ env }`) are read when the run starts and
+   * reach Codex only through its process environment, under
+   * `ADK_BRIDGE_MCP_<NAME>_TOKEN` (an `Authorization` header with prefix
+   * `"Bearer "`), `ADK_BRIDGE_MCP_<NAME>_HEADER_<n>` (other headers) or
+   * their own name (stdio env); `shell_environment_policy.exclude` keeps
+   * them from the agent's shell, and events are scrubbed. Under a
+   * `read-only` policy every server must be `readOnly: true`. A host-config
+   * server of the same name is refused while the network is off.
+   */
+  mcpServers?: Readonly<Record<string, ClaudeMcpServer>>;
+  /** Names in `mcpServers` that Codex must start (`required = true`). */
+  requiredMcpServers?: string[];
 }
 
 /** How to install the Codex CLI, for the missing-dependency error. */
@@ -552,6 +586,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
   readonly #allowUnenforcedNetwork: boolean;
   readonly #allowUnenforcedPaths: boolean;
   readonly #listMcpServers?: CodexMcpLister;
+  readonly #mcp: CheckedCodexMcpServers;
   readonly #model: string | undefined;
 
   /**
@@ -612,6 +647,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       config.requireExplicitModel ?? false,
       MODEL_ALIAS_DENYLIST.codex,
     );
+    const mcp = checkCodexMcpOptions("CodexCliDriver", config);
     super({
       providerId: CODEX_PROVIDER.id,
       command:
@@ -632,6 +668,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     this.#allowUnenforcedNetwork = config.allowUnenforcedNetwork ?? false;
     this.#allowUnenforcedPaths = config.allowUnenforcedPaths ?? false;
     this.#listMcpServers = config.listMcpServers;
+    this.#mcp = mcp;
     this.#model = model;
   }
 
@@ -671,6 +708,16 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
    */
   async *run(
     request: ExternalAgentRunRequest,
+  ): AsyncIterable<ExternalAgentEvent> {
+    // Every event leaves through the run's scrubber, which holds the MCP
+    // secrets once they are read.
+    const scrubber = new SecretScrubber();
+    yield* scrubbedRun(scrubber, this.#run(request, scrubber));
+  }
+
+  async *#run(
+    request: ExternalAgentRunRequest,
+    scrubber: SecretScrubber,
   ): AsyncIterable<ExternalAgentEvent> {
     const signal = resolveAbortSignal(request);
     if (signal?.aborted) {
@@ -731,6 +778,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       lister:
         this.#listMcpServers ??
         ((options) => listCodexMcpServers(options, this.#spawn)),
+      declaredNames: this.#mcp.servers.map((server) => server.name),
       allowUnenforcedNetwork: this.#allowUnenforcedNetwork,
       runtime: "Codex CLI",
       commandNotFound: codexCliMissing,
@@ -738,6 +786,24 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     if (mcp.refusal) {
       yield* refuse(mcp.refusal);
       return;
+    }
+    let plan: CodexMcpRunPlan;
+    try {
+      plan = await planCodexMcpRun({
+        driver: "CodexCliDriver",
+        mcp: this.#mcp,
+        request,
+        driverEnv: this.#env,
+        childEnv: env,
+        ...(signal ? { signal } : {}),
+        scrubber,
+      });
+    } catch (error) {
+      if (error instanceof ExternalAgentPolicyError) {
+        yield* refuse(error);
+        return;
+      }
+      throw error;
     }
     if (signal?.aborted) {
       return;
@@ -749,7 +815,10 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     };
     // The one run loop lives in `runCodexTurn`: this driver only supplies a
     // client whose threads run `codex exec --json`.
-    const client = this.#client(request, launch, env, mcp.overrides);
+    const client = this.#client(request, launch, { ...env, ...plan.env }, [
+      ...mcp.overrides,
+      ...plan.overrides,
+    ]);
     const toolStarts = new Map<string, number>();
     let toolCount = 0;
     yield* runCodexTurn({

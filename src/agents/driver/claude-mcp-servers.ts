@@ -159,6 +159,18 @@ export interface ClaudeMcpStdioServer extends ClaudeMcpServerCommon {
 export type ClaudeMcpServer = ClaudeMcpHttpServer | ClaudeMcpStdioServer;
 
 /**
+ * Neutral names of the declared server shapes: the Codex drivers take the
+ * same `mcpServers` as the Claude Agent SDK driver.
+ *
+ * @experimental
+ */
+export type McpServer = ClaudeMcpServer;
+/** @experimental */
+export type McpHttpServer = ClaudeMcpHttpServer;
+/** @experimental */
+export type McpStdioServer = ClaudeMcpStdioServer;
+
+/**
  * A declared server as the driver keeps it after the construction checks.
  *
  * @internal

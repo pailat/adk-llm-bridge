@@ -53,9 +53,12 @@ export type {
   ClaudeMcpServer,
   ClaudeMcpServerCommon,
   ClaudeMcpStdioServer,
+  McpHttpServer,
   McpPublicValue,
   McpSecretRef,
   McpSecretResolver,
+  McpServer,
+  McpStdioServer,
   McpValue,
 } from "./driver/claude-mcp-servers.js";
 export { selectMcpServers } from "./driver/claude-mcp-servers.js";

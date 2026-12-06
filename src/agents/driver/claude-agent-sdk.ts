@@ -142,6 +142,7 @@ import {
   sandboxTempRoots,
   stringValue,
   validateDriverConfig,
+  worldWritableTempRoots,
 } from "./shared.js";
 import {
   type StrictBinaryCheck,
@@ -3145,17 +3146,6 @@ class McpServerUnavailableError extends Error {
  * `ready`: the declared MCP servers are delivered before the user message.
  * When `ready` gives `false` the iterable ends without the message.
  */
-/**
- * World-writable temp directories that exist on this host (`/var/tmp`,
- * `/dev/shm`), canonical. A stdio server's command or path arguments there
- * could be replaced by any local user, the agent included.
- */
-function worldWritableTempRoots(): string[] {
-  return ["/var/tmp", "/dev/shm"]
-    .map((path) => canonicalPath(path, "/"))
-    .filter((path): path is string => path !== undefined);
-}
-
 function gatedPrompt(
   prompt: string | AsyncIterable<unknown>,
   ready: () => Promise<boolean>,

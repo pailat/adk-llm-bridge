@@ -786,3 +786,14 @@ export function sandboxTempRoots(
     ),
   ];
 }
+
+/**
+ * World-writable temp directories that exist on this host (`/var/tmp`,
+ * `/dev/shm`), canonical. A stdio server's command or path arguments there
+ * could be replaced by any local user, the agent included.
+ */
+export function worldWritableTempRoots(): string[] {
+  return ["/var/tmp", "/dev/shm"]
+    .map((path) => canonicalPath(path, "/"))
+    .filter((path): path is string => path !== undefined);
+}

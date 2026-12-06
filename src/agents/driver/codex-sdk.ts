@@ -9,12 +9,20 @@ import type { ExternalAgentPermissionPolicy } from "../permissions/schema.js";
 import { CODEX_PROVIDER } from "../provider/codex.js";
 import type { AgentRuntimeCapabilities } from "../runtime/capabilities.js";
 import { classifyRecoverable } from "../runtime/error-classification.js";
+import type { ClaudeMcpServer } from "./claude-mcp-servers.js";
 import type { CodexInputPart } from "./codex-input-mapper.js";
 import {
   type CodexMcpLister,
   codexApprovalsReviewerOverrides,
   codexMcpDisableOverrides,
 } from "./codex-mcp.js";
+import {
+  type CheckedCodexMcpServers,
+  type CodexMcpRunPlan,
+  checkCodexMcpOptions,
+  planCodexMcpRun,
+  scrubbedRun,
+} from "./codex-mcp-servers.js";
 import {
   codexFailureMessage,
   codexThreadStartedId,
@@ -41,6 +49,7 @@ import {
   codexStateKey,
   prepareCodexTurn,
 } from "./codex-session.js";
+import { SecretScrubber } from "./mcp-secrets.js";
 import {
   assertModelOption,
   assertNoCodexConfigModelOverride,
@@ -52,6 +61,7 @@ import {
 import { CODEX_SDK_OPTION_KEYS } from "./option-keys.js";
 import {
   dependencyMissing,
+  EXTERNAL_AGENT_MCP_SERVER_INVALID,
   EXTERNAL_AGENT_OPTION_UNSUPPORTED,
   ExternalAgentPolicyError,
   networkUnenforceable,
@@ -334,6 +344,18 @@ export interface CodexSdkDriverConfig {
    * (`PATH` included) and working directory the client gets.
    */
   listMcpServers?: CodexMcpLister;
+  /**
+   * MCP servers the run's Codex loads, by name: the same shapes and checks as
+   * `ClaudeAgentSdkDriver`'s `mcpServers`, except that `sse` is refused
+   * (Codex has no SSE transport). Each becomes `configOverrides`
+   * (`mcp_servers.<name>.*`; see `CodexCliDriverConfig.mcpServers` for the
+   * mapping, the network rules and how secrets travel). A name also set in
+   * `config.mcp_servers` is refused, and a prebuilt `sdk` client is refused
+   * (the driver cannot add overrides to it).
+   */
+  mcpServers?: Readonly<Record<string, ClaudeMcpServer>>;
+  /** Names in `mcpServers` that Codex must start (`required = true`). */
+  requiredMcpServers?: string[];
 }
 
 /**
@@ -409,6 +431,7 @@ export class CodexSdkDriver {
   #warnedUncontained = false;
   readonly #strictBinaryResolution: boolean;
   readonly #listMcpServers?: CodexMcpLister;
+  readonly #mcp: CheckedCodexMcpServers;
 
   /**
    * @param config - Driver options; all optional.
@@ -427,6 +450,11 @@ export class CodexSdkDriver {
     assertKnownDriverOptions("CodexSdkDriver", config, CODEX_SDK_OPTION_KEYS);
     validateDriverConfig("CodexSdkDriver", config, CODEX_SDK_BOOLEAN_OPTIONS);
     assertNoCodexConfigModelOverride("CodexSdkDriver", config.config);
+    this.#mcp = checkCodexMcpOptions(
+      "CodexSdkDriver",
+      config,
+      configuredMcpServerNames(config.config),
+    );
     this.#model = assertModelOption(
       "CodexSdkDriver",
       config.model,
@@ -512,6 +540,16 @@ export class CodexSdkDriver {
   async *run(
     request: ExternalAgentRunRequest,
   ): AsyncIterable<ExternalAgentEvent> {
+    // Every event leaves through the run's scrubber, which holds the MCP
+    // secrets once they are read.
+    const scrubber = new SecretScrubber();
+    yield* scrubbedRun(scrubber, this.#run(request, scrubber));
+  }
+
+  async *#run(
+    request: ExternalAgentRunRequest,
+    scrubber: SecretScrubber,
+  ): AsyncIterable<ExternalAgentEvent> {
     yield {
       type: "started",
       providerId: this.providerId,
@@ -538,6 +576,16 @@ export class CodexSdkDriver {
       return;
     }
 
+    if (this.#sdk && this.#mcp.servers.length > 0) {
+      yield policyErrorEvent(
+        new ExternalAgentPolicyError(
+          EXTERNAL_AGENT_MCP_SERVER_INVALID,
+          "CodexSdkDriver: mcpServers needs a client the driver builds: a prebuilt sdk client cannot take the config overrides. Drop sdk, or put the servers in its own config.",
+        ),
+      );
+      yield { type: "completed", exitCode: 1, timestamp: Date.now() };
+      return;
+    }
     let configOverrides: readonly string[] = [];
     if (
       this.#sdk &&
@@ -555,6 +603,7 @@ export class CodexSdkDriver {
       return;
     }
     let Codex: CodexSdkConstructor | undefined;
+    let plan: CodexMcpRunPlan = { overrides: [], env: {} };
     if (!this.#sdk) {
       // A missing SDK package is reported first: it is the setup error to
       // fix, and the MCP listing below needs the binary the package ships.
@@ -597,6 +646,7 @@ export class CodexSdkDriver {
               cwd: request.workingDirectory,
               lister: this.#listMcpServers,
               configuredNames: configuredMcpServerNames(this.#config),
+              declaredNames: this.#mcp.servers.map((server) => server.name),
               allowUnenforcedNetwork: this.#allowUnenforcedNetwork,
               runtime: "Codex",
               commandNotFound: missingBinary,
@@ -607,6 +657,24 @@ export class CodexSdkDriver {
         return;
       }
       configOverrides = mcp.overrides;
+      try {
+        plan = await planCodexMcpRun({
+          driver: "CodexSdkDriver",
+          mcp: this.#mcp,
+          request,
+          driverEnv: this.#env,
+          childEnv: this.runEnv(request, binary),
+          scrubber,
+        });
+      } catch (error) {
+        if (error instanceof ExternalAgentPolicyError) {
+          yield policyErrorEvent(error);
+          yield { type: "completed", exitCode: 1, timestamp: Date.now() };
+          return;
+        }
+        throw error;
+      }
+      configOverrides = [...configOverrides, ...plan.overrides];
     }
 
     yield* runCodexTurn({
@@ -615,7 +683,7 @@ export class CodexSdkDriver {
         const sdk =
           this.#sdk ??
           new (Codex as CodexSdkConstructor)(
-            this.buildClientOptions(request, configOverrides),
+            this.buildClientOptions(request, configOverrides, plan.env),
           );
         // The SDK writes the prompt to codex's stdin with no error listener,
         // so a codex that is gone before it read the prompt would end the host
@@ -657,11 +725,14 @@ export class CodexSdkDriver {
    * @param request - The run.
    * @param configOverrides - Raw `--config` values, such as the MCP server
    * disables computed without `allowNetwork: true`. Omitted when empty.
+   * @param extraEnv - Variables added to the client's environment (the
+   * secrets of declared MCP servers).
    * @returns The `Codex` constructor options.
    */
   buildClientOptions(
     request: ExternalAgentRunRequest,
     configOverrides: readonly string[] = [],
+    extraEnv: Readonly<Record<string, string>> = {},
   ): CodexSdkOptions {
     const binary = this.resolveCodexBinary(request);
     // The reviewer pin comes last, so neither `config` nor a host
@@ -676,7 +747,7 @@ export class CodexSdkDriver {
       apiKey: this.#apiKey ?? readCredentialEnv(request, "CODEX_API_KEY"),
       config: this.#config,
       configOverrides: overrides.length > 0 ? overrides : undefined,
-      env: this.runEnv(request, binary),
+      env: { ...this.runEnv(request, binary), ...extraEnv },
     }) as CodexSdkOptions;
   }
 
