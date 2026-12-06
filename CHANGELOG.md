@@ -12,6 +12,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Retry a blocked Windows checkpoint-lock rename within the configured lock wait budget and keep the filesystem error if that budget expires.
 
+### Security
+
+- Update the locked `cross-spawn` and `minimatch` dependencies to patched
+  versions. [cross-spawn advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f)
+  and [minimatch advisory](https://github.com/advisories/GHSA-3924-r96c-gp9w).
+
 ## [0.7.5] - 2026-12-03
 
 ### Added
