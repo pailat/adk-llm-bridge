@@ -2021,9 +2021,19 @@ export class ClaudeAgentSdkDriver {
     // permission callback the host's guard allows them (an `allowedTools`
     // entry next to `canUseTool` would make the SDK warn); without one, a
     // rule does.
+    // Declared MCP tools are approved the same way: with nobody to ask, the
+    // declaration (its `tools` list, and `readOnly` under a read-only policy)
+    // is the approval, or Claude Code would deny every call. The PreToolUse
+    // hook still denies the tools of undeclared servers.
     const allowedTools = request.requestPermission
       ? undefined
-      : plan.readOnlyWebTools;
+      : nonEmpty([
+          ...(plan.readOnlyWebTools ?? []),
+          ...declaredMcpAllowRules(
+            this.declaredMcpServers(),
+            request.permissions,
+          ),
+        ]);
     if (!plan.isolated) {
       return {
         tools: plan.tools,
@@ -3345,6 +3355,35 @@ function withIsolationHook(
     onDenied: (toolName) => {
       if (!isExpectedClaudeTool(toolName, expectation)) onBlocked(toolName);
     },
+  });
+}
+
+function nonEmpty<T>(items: T[]): T[] | undefined {
+  return items.length > 0 ? items : undefined;
+}
+
+/**
+ * `allowedTools` rules for the declared MCP servers of a run nobody can be
+ * asked about: `mcp__<server>__<tool>` per listed tool, `mcp__<server>` for a
+ * server without a `tools` list. Under a read-only policy (also when none is
+ * set) only the listed tools {@link readOnlyMcpToolAllowed} accepts.
+ */
+function declaredMcpAllowRules(
+  declared: readonly ExternalAgentMcpServerGrant[],
+  policy: ExternalAgentPermissionPolicy | undefined,
+): string[] {
+  const readOnly = (policy?.mode ?? "read-only") === "read-only";
+  const effective: ExternalAgentPermissionPolicy = { mode: "read-only" };
+  return declared.flatMap((server) => {
+    if (server.tools === undefined) {
+      return readOnly ? [] : [`mcp__${server.name}`];
+    }
+    return server.tools
+      .map((tool) => `mcp__${server.name}__${tool}`)
+      .filter(
+        (name) =>
+          !readOnly || readOnlyMcpToolAllowed(effective, name, declared),
+      );
   });
 }
 

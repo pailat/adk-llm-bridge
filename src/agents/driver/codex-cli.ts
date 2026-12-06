@@ -87,6 +87,7 @@ import {
 } from "./spawn.js";
 import {
   assertNoPinnedArgOverride,
+  findPinnedArgOverride,
   type PinnedFlags,
   SubprocessJsonlDriver,
 } from "./subprocess-jsonl.js";
@@ -141,7 +142,6 @@ const CODEX_CLI_PINNED_FLAGS: PinnedFlags = {
     "web_search",
     "tools",
     "mcp_servers",
-    "shell_environment_policy",
     "features",
     "agents",
     "profile",
@@ -650,6 +650,27 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       MODEL_ALIAS_DENYLIST.codex,
     );
     const mcp = checkCodexMcpOptions("CodexCliDriver", config);
+    // With declared servers the driver sets `shell_environment_policy.exclude`
+    // (the secret variables stay out of the agent's shell), so a later `-c`
+    // for that table must not replace it. Without them it stays the user's.
+    if (
+      mcp.servers.length > 0 &&
+      !(config.allowPolicyOverrideArgs ?? false) &&
+      config.args !== undefined
+    ) {
+      const clash = findPinnedArgOverride(config.args, {
+        flags: [],
+        configFlags: CODEX_CLI_PINNED_FLAGS.configFlags ?? [],
+        configKeys: ["shell_environment_policy"],
+        booleanShortFlags: CODEX_CLI_PINNED_FLAGS.booleanShortFlags ?? [],
+      });
+      if (clash !== undefined) {
+        throw new ExternalAgentPolicyError(
+          EXTERNAL_AGENT_OPTION_UNSUPPORTED,
+          `CodexCliDriver: the args entry "${clash}" sets shell_environment_policy, which the driver sets itself when mcpServers is set (it excludes the MCP secret variables from the agent's shell), so the run would not keep them out. Remove the entry, drop mcpServers, or build the driver with allowPolicyOverrideArgs: true to pass it anyway.`,
+        );
+      }
+    }
     super({
       providerId: CODEX_PROVIDER.id,
       command:

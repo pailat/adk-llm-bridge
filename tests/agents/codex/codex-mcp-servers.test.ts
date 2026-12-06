@@ -13,6 +13,7 @@ import {
   type CodexCliSpawn,
 } from "../../../src/agents/driver/codex-cli.js";
 import { CodexSdkDriver } from "../../../src/agents/driver/codex-sdk.js";
+import { tomlString } from "../../../src/agents/driver/codex-mcp-servers.js";
 import { mcpSecretHost } from "../../../src/agents/driver/mcp-secrets.js";
 import {
   CODEX_CLI_OPTION_KEYS,
@@ -173,6 +174,32 @@ describe("construction", () => {
     ).toBe(EXTERNAL_AGENT_MCP_SERVER_INVALID);
   });
 
+  test("shell_environment_policy args are pinned only with mcpServers", () => {
+    const args = ["-c", "shell_environment_policy.inherit=all"];
+    expect(() => new CodexCliDriver({ args })).not.toThrow();
+    let message = "";
+    expect(
+      policyCode(() => {
+        try {
+          return new CodexCliDriver({ args, mcpServers: figma });
+        } catch (error) {
+          message = (error as Error).message;
+          throw error;
+        }
+      }),
+    ).toBe("EXTERNAL_AGENT_OPTION_UNSUPPORTED");
+    expect(message).toContain("shell_environment_policy");
+    expect(message).toContain("mcpServers");
+  });
+
+  test("the SDK refuses a raw config shell_environment_policy with mcpServers", () => {
+    const config = { shell_environment_policy: { inherit: "all" } };
+    expect(() => new CodexSdkDriver({ config })).not.toThrow();
+    expect(
+      policyCode(() => new CodexSdkDriver({ config, mcpServers: figma })),
+    ).toBe(EXTERNAL_AGENT_MCP_SERVER_INVALID);
+  });
+
   test("the SDK refuses typed and raw config for the same name", () => {
     expect(
       policyCode(
@@ -213,6 +240,10 @@ describe("CLI argv", () => {
     );
     expect(overrides).toContain("mcp_servers.figma.tool_timeout_sec=30");
     expect(overrides).toContain("mcp_servers.figma.required=true");
+    // `codex exec` cancels every MCP call it would have to ask about.
+    expect(overrides).toContain(
+      'mcp_servers.figma.default_tools_approval_mode="approve"',
+    );
   });
 
   test("an https server needs allowNetwork", async () => {
@@ -252,6 +283,55 @@ describe("CLI argv", () => {
     expect(events.find((e) => e.type === "error")).toMatchObject({
       code: EXTERNAL_AGENT_MCP_SERVER_INVALID,
     });
+  });
+
+  test("a host server with a declared name is refused with the network allowed", async () => {
+    const { spawn, state } = fakeSpawn();
+    const events = await collect(
+      new CodexCliDriver({
+        spawn,
+        listMcpServers: async () => ["host-srv"],
+        mcpServers: { "host-srv": { type: "http", url: FIGMA_URL } },
+      }).run(request(ONLINE)),
+    );
+    expect(state.runs).toHaveLength(0);
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      code: EXTERNAL_AGENT_MCP_SERVER_INVALID,
+    });
+  });
+
+  test("a listing failure with declared servers is refused, even when allowed to run unenforced", async () => {
+    for (const permissions of [ONLINE, SEALED]) {
+      const { spawn, state } = fakeSpawn();
+      const events = await collect(
+        new CodexCliDriver({
+          spawn,
+          allowUnenforcedNetwork: true,
+          listMcpServers: async () => {
+            throw new Error("boom");
+          },
+          mcpServers: figma,
+        }).run(request(permissions)),
+      );
+      expect(state.runs).toHaveLength(0);
+      expect(events.find((e) => e.type === "error")).toMatchObject({
+        code: EXTERNAL_AGENT_MCP_SERVER_INVALID,
+      });
+    }
+  });
+
+  test("with the network allowed and no clash nothing is disabled", async () => {
+    const { spawn, state } = fakeSpawn();
+    await collect(
+      new CodexCliDriver({
+        spawn,
+        listMcpServers: async () => ["host-srv"],
+        mcpServers: figma,
+      }).run(request(ONLINE)),
+    );
+    const overrides = overridesOf(state.runs[0]?.args ?? []);
+    expect(overrides.some((o) => o.endsWith(".enabled=false"))).toBe(false);
+    expect(overrides).toContain(`mcp_servers.figma.url="${FIGMA_URL}"`);
   });
 
   test("a Bearer Authorization secret travels in the process env only", async () => {
@@ -335,6 +415,12 @@ describe("CLI argv", () => {
     );
     expect(run?.env.ACME_API_KEY).toBe(KEY);
     expect(JSON.stringify(run?.args)).not.toContain(KEY);
+  });
+
+  test("DEL and control characters are escaped in TOML strings", () => {
+    expect(tomlString("a\u007fb\u0001c\td\"e")).toBe(
+      String.raw`"a\u007Fb\u0001c\td\"e"`,
+    );
   });
 
   test("a secret the agent could read from the process is refused", async () => {
@@ -441,6 +527,7 @@ describe("SDK config", () => {
       `mcp_servers.figma.url="${FIGMA_URL}"`,
       'mcp_servers.figma.bearer_token_env_var="ADK_BRIDGE_MCP_FIGMA_TOKEN"',
       "mcp_servers.figma.required=true",
+      'mcp_servers.figma.default_tools_approval_mode="approve"',
       'shell_environment_policy.exclude=["ADK_BRIDGE_MCP_*"]',
       'approvals_reviewer="user"',
     ]);

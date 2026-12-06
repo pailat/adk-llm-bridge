@@ -456,6 +456,20 @@ export class CodexSdkDriver {
       config,
       configuredMcpServerNames(config.config),
     );
+    if (
+      this.#mcp.servers.length > 0 &&
+      Object.keys(config.config ?? {}).some((key) =>
+        key
+          .replace(/["'\s]/g, "")
+          .toLowerCase()
+          .startsWith("shell_environment_policy"),
+      )
+    ) {
+      throw new ExternalAgentPolicyError(
+        EXTERNAL_AGENT_MCP_SERVER_INVALID,
+        "CodexSdkDriver: config.shell_environment_policy cannot be set with mcpServers: the driver sets shell_environment_policy.exclude to keep MCP secrets from the agent's shell. Remove it from config.",
+      );
+    }
     this.#model = assertModelOption(
       "CodexSdkDriver",
       config.model,
@@ -639,7 +653,8 @@ export class CodexSdkDriver {
       // bare `codex` would be looked up on PATH, which can name a directory
       // inside the workspace.
       const mcp =
-        binary.path === undefined && !networkAllowed(request.permissions)
+        binary.path === undefined &&
+        (!networkAllowed(request.permissions) || this.#mcp.servers.length > 0)
           ? { refusal: missingBinary() }
           : await codexMcpDisableOverrides(request.permissions, {
               command: binary.path ?? "codex",

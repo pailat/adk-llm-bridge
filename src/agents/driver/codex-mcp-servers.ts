@@ -169,10 +169,18 @@ export interface CodexMcpRunPlan {
 
 const EMPTY_PLAN: CodexMcpRunPlan = Object.freeze({ overrides: [], env: {} });
 
-/** A TOML basic string (JSON string syntax is a subset of it). */
-function str(value: string): string {
-  return JSON.stringify(value);
+/**
+ * A TOML basic string. JSON string syntax is a subset of it, except that
+ * TOML also forbids DEL (0x7F) unescaped; JSON escapes the other control
+ * characters.
+ *
+ * @internal
+ */
+export function tomlString(value: string): string {
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007F");
 }
+
+const str = tomlString;
 
 function arr(values: readonly string[]): string {
   return `[${values.map(str).join(",")}]`;
@@ -347,6 +355,11 @@ export async function planCodexMcpRun(input: {
       if (mcp.required.has(server.name)) {
         overrides.push(`${prefix}.required=true`);
       }
+      // `codex exec` cannot ask, so it cancels every MCP call it would have
+      // to approve ("interactive approval is unavailable in exec mode";
+      // `auto` still cancels). Declaring the server, with its `tools`
+      // allowlist and readOnly attestation, is the host's approval.
+      overrides.push(`${prefix}.default_tools_approval_mode="approve"`);
     }
     if (hasMcpSecrets(servers)) {
       overrides.push(`shell_environment_policy.exclude=${arr(excluded)}`);
