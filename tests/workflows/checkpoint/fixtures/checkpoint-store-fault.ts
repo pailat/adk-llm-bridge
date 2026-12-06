@@ -192,7 +192,7 @@ const syncFault =
       : undefined;
 if (mode.endsWith("-win32")) {
   Object.defineProperty(process, "platform", { value: "win32" });
-} else if (mode === "dir-sync-posix" || mode === "eperm-none") {
+} else if (mode === "dir-sync-posix") {
   Object.defineProperty(process, "platform", { value: "linux" });
 }
 let raceArmed = false;

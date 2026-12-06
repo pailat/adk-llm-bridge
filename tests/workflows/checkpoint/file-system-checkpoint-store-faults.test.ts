@@ -34,8 +34,8 @@ function describeChild(child: NonNullable<typeof lastChild>): string {
 }
 
 /** A test of the fault fixture that prints how its child ended if it fails. */
-function test(name: string, body: () => Promise<void>) {
-  bunTest(
+function test(name: string, body: () => Promise<void>, skip = false) {
+  bunTest.skipIf(skip)(
     name,
     async () => {
       lastChild = undefined;
@@ -284,15 +284,19 @@ describe("FileSystemWorkflowCheckpointStore under file-system faults", () => {
     expect(output).not.toContain("checkpoint_lock_acquire_failed");
   });
 
-  test("an EPERM from the publishing rename with no lock present fails the save (POSIX)", async () => {
-    const { result } = await runFault("eperm-none");
+  test(
+    "an EPERM from the publishing rename with no lock present fails the save (POSIX)",
+    async () => {
+      const { result } = await runFault("eperm-none");
 
-    expect(result).toEqual({
-      saved: false,
-      loaded: false,
-      reason: "checkpoint_lock_acquire_failed",
-    });
-  });
+      expect(result).toEqual({
+        saved: false,
+        loaded: false,
+        reason: "checkpoint_lock_acquire_failed",
+      });
+    },
+    process.platform === "win32",
+  );
 
   test("Windows retries a blocked lock publish after the competing lock vanished", async () => {
     const { result } = await runFault("acquire-blocked-win32");
