@@ -69,6 +69,8 @@ async function runFault(
     | "wait-vanish"
     | "eperm-live"
     | "eperm-none"
+    | "acquire-blocked-win32"
+    | "acquire-blocked-forever-win32"
     | "busy-release"
     | "publish-blocked"
     | "publish-blocked-forever"
@@ -282,7 +284,7 @@ describe("FileSystemWorkflowCheckpointStore under file-system faults", () => {
     expect(output).not.toContain("checkpoint_lock_acquire_failed");
   });
 
-  test("an EPERM from the publishing rename with no lock present fails the save", async () => {
+  test("an EPERM from the publishing rename with no lock present fails the save (POSIX)", async () => {
     const { result } = await runFault("eperm-none");
 
     expect(result).toEqual({
@@ -290,6 +292,30 @@ describe("FileSystemWorkflowCheckpointStore under file-system faults", () => {
       loaded: false,
       reason: "checkpoint_lock_acquire_failed",
     });
+  });
+
+  test("Windows retries a blocked lock publish after the competing lock vanished", async () => {
+    const { result } = await runFault("acquire-blocked-win32");
+    expect(result).toEqual({
+      saved: true,
+      loaded: true,
+      attempts: 4,
+      candidatesLeft: 0,
+    });
+  });
+
+  test("Windows preserves the rename failure after the lock wait budget expires", async () => {
+    const { result } = await runFault("acquire-blocked-forever-win32");
+    expect(result).toMatchObject({
+      saved: false,
+      loaded: false,
+      reason: "checkpoint_lock_acquire_failed",
+      causeCode: "EACCES",
+      syscall: "rename",
+      candidatesLeft: 0,
+    });
+    expect(Number(result.attempts)).toBeGreaterThan(1);
+    expect(Number(result.elapsedMs)).toBeGreaterThanOrEqual(500);
   });
 
   test("a release retries a rename a waiter's open file blocks (Windows EBUSY)", async () => {

@@ -14,7 +14,10 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { warn } from "../../utils/log.js";
 import { WorkflowError } from "../contracts.js";
-import { renameRetryingBlocked } from "../internal/blocked-rename.js";
+import {
+  isBlockedRename,
+  renameRetryingBlocked,
+} from "../internal/blocked-rename.js";
 import {
   DIRECTORY_LOCK_OWNER_FILE,
   type DirectoryLockOwner,
@@ -447,6 +450,24 @@ export class FileSystemWorkflowCheckpointStore
             );
           }
           if (!(await isLockContention(error, lockPath))) {
+            // On Windows the other process may have released the lock by
+            // the time we look, or still have a handle on the directory.
+            const remaining =
+              this.#lockTimeoutMs - (monotonicNow() - startedAt);
+            if (
+              process.platform === "win32" &&
+              isBlockedRename(error) &&
+              remaining > 0
+            ) {
+              await abortableDelay(
+                Math.min(this.#lockRetryMs, remaining),
+                this.#signal,
+                checkpointKey,
+              );
+              if (monotonicNow() - startedAt < this.#lockTimeoutMs) {
+                continue;
+              }
+            }
             throw ioError(
               "checkpoint_lock_acquire_failed",
               checkpointKey,

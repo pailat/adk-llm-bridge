@@ -36,7 +36,9 @@
  * `eperm-live` makes the waiter's publishing rename fail with `EPERM` while a
  * live holder owns the lock (Windows reports that, not `EEXIST`); the holder
  * retires 50 ms after that refusal. `eperm-none` is the same `EPERM` with no
- * lock present.
+ * lock present. The `acquire-blocked*-win32` modes simulate a lock candidate
+ * rename blocked after the other owner retired its lock, either transiently
+ * or for the whole wait budget.
  * `busy-release` fails the first two lock-to-tombstone renames with `EBUSY`.
  * `publish-blocked` fails the first three checkpoint publishing renames
  * (temporary file to checkpoint) with `EPERM`, as Windows does while a reader
@@ -98,6 +100,8 @@ const MODES = [
   "wait-vanish",
   "eperm-live",
   "eperm-none",
+  "acquire-blocked-win32",
+  "acquire-blocked-forever-win32",
   "busy-release",
   "publish-blocked",
   "publish-blocked-forever",
@@ -188,7 +192,7 @@ const syncFault =
       : undefined;
 if (mode.endsWith("-win32")) {
   Object.defineProperty(process, "platform", { value: "win32" });
-} else if (mode === "dir-sync-posix") {
+} else if (mode === "dir-sync-posix" || mode === "eperm-none") {
   Object.defineProperty(process, "platform", { value: "linux" });
 }
 let raceArmed = false;
@@ -251,6 +255,10 @@ let replaceLockPath: string | undefined;
 let vanishLockPath: string | undefined;
 let vanishLstats = 0;
 let epermLockPath: string | undefined;
+const acquireBlocked = mode.startsWith("acquire-blocked");
+const lockTimeoutMs = 500;
+const acquireBlockCodes = ["EPERM", "EBUSY", "EACCES"];
+let acquireAttempts = 0;
 let epermArmed = false;
 let busyLeft = 2;
 let publishBlocks = 0;
@@ -358,6 +366,19 @@ const faultFs = {
       }
       if (!syncedOwners.has(join(from, "owner.json"))) {
         unsyncedOwnerAtPublish += 1;
+      }
+    }
+    if (publishing && acquireBlocked) {
+      const code =
+        mode === "acquire-blocked-forever-win32"
+          ? "EACCES"
+          : acquireBlockCodes[acquireAttempts];
+      acquireAttempts += 1;
+      if (code !== undefined) {
+        throw Object.assign(new Error("injected blocked lock rename"), {
+          code,
+          syscall: "rename",
+        });
       }
     }
     if (publishing && epermArmed) {
@@ -571,7 +592,16 @@ const checkpoint = await createWorkflowCheckpoint({
   input: "input",
   now: 1,
 });
-const store = new FileSystemWorkflowCheckpointStore({ root });
+const store = new FileSystemWorkflowCheckpointStore({
+  root,
+  ...(acquireBlocked
+    ? {
+        lockRetryMs: 1,
+        lockTimeoutMs:
+          mode === "acquire-blocked-forever-win32" ? lockTimeoutMs : 10_000,
+      }
+    : {}),
+});
 if (mode === "eperm-none") epermArmed = true;
 const result: {
   saved: boolean;
@@ -588,15 +618,28 @@ try {
 } catch (error) {
   const details = (
     error as {
-      details?: { reason?: unknown; causeCode?: unknown; waitedMs?: unknown };
+      details?: {
+        reason?: unknown;
+        causeCode?: unknown;
+        syscall?: unknown;
+        waitedMs?: unknown;
+      };
     }
   ).details;
   result.reason = details?.reason;
-  if (mode.startsWith("publish-blocked")) {
+  if (acquireBlocked || mode.startsWith("publish-blocked")) {
     result.causeCode = details?.causeCode;
-    result.waitedMs = details?.waitedMs;
+    if (acquireBlocked) result.syscall = details?.syscall;
+    else result.waitedMs = details?.waitedMs;
     result.elapsedMs = Math.round(performance.now() - saveStartedAt);
   }
+}
+if (acquireBlocked) {
+  const shard = join(root, (await real.readdir(root))[0] ?? "");
+  result.attempts = acquireAttempts;
+  result.candidatesLeft = (await real.readdir(shard)).filter((name) =>
+    name.includes(".lock.candidate."),
+  ).length;
 }
 if (mode.startsWith("publish-blocked")) {
   const shard = join(root, (await real.readdir(root))[0] ?? "");

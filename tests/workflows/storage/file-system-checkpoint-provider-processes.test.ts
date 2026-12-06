@@ -58,13 +58,13 @@ const children: ChildProcess[] = [];
 let startedChildren: { label: string; running: RunningChild }[] = [];
 
 /** A test that prints how each of its children ended when it fails. */
-function test(name: string, body: () => Promise<void>, timeoutMs: number) {
-  // Skipped on Windows; the tests keep running on macOS and Linux. The two
-  // concurrent-save tests: saves from several processes are not yet supported
-  // on Windows (https://github.com/pailat/adk-llm-bridge/issues/117). The kill
-  // test: it timed out there waiting for two acknowledged saves from the child
-  // (30 s); cause not yet diagnosed.
-  bunTest.skipIf(process.platform === "win32")(
+function test(
+  name: string,
+  body: () => Promise<void>,
+  timeoutMs: number,
+  skip = false,
+) {
+  bunTest.skipIf(skip)(
     name,
     async () => {
       startedChildren = [];
@@ -365,82 +365,90 @@ describe("FileSystemWorkflowCheckpointProvider across processes", () => {
     }
   }, 90_000);
 
-  test("a process killed with SIGKILL inside a save loop leaves the last acknowledged checkpoint loadable", async () => {
-    const padding = "x".repeat(PADDING_BYTES);
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const root = await tempRoot();
-      const loop = start(SAVE_LOOP, [root], `save-loop-${attempt}`);
-      try {
-        await waitFor(
-          () =>
-            loop.lines.length >= 2 ||
-            loop.lines.some((line) => line.includes('"error"')),
-          "two acknowledged saves",
-        );
-        expect(loop.lines.some((line) => line.includes('"error"'))).toBe(false);
-        if (attempt % 2 === 0) {
-          // Kill a random few milliseconds after a save took its lock, so some
-          // attempts land while the temporary file is being written.
-          await waitForAsync(
-            async () => (await lockEntries(root)).length > 0,
-            "a save holding the lock",
+  // The kill test timed out on Windows waiting for two acknowledged saves.
+  test(
+    "a process killed with SIGKILL inside a save loop leaves the last acknowledged checkpoint loadable",
+    async () => {
+      const padding = "x".repeat(PADDING_BYTES);
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const root = await tempRoot();
+        const loop = start(SAVE_LOOP, [root], `save-loop-${attempt}`);
+        try {
+          await waitFor(
+            () =>
+              loop.lines.length >= 2 ||
+              loop.lines.some((line) => line.includes('"error"')),
+            "two acknowledged saves",
           );
-          await new Promise((r) => setTimeout(r, Math.random() * 20));
-        } else {
-          // Kill the instant the checkpoint file is first touched by a save: a
-          // write that changed the file in place would be cut off half-way.
-          const path = checkpointFile(root);
-          const before = statSync(path).mtimeMs;
-          const deadline = Date.now() + 30_000;
-          while (statSync(path).mtimeMs === before && Date.now() < deadline) {
-            // Busy wait: a sleep would let the write finish.
+          expect(loop.lines.some((line) => line.includes('"error"'))).toBe(
+            false,
+          );
+          if (attempt % 2 === 0) {
+            // Kill a random few milliseconds after a save took its lock, so some
+            // attempts land while the temporary file is being written.
+            await waitForAsync(
+              async () => (await lockEntries(root)).length > 0,
+              "a save holding the lock",
+            );
+            await new Promise((r) => setTimeout(r, Math.random() * 20));
+          } else {
+            // Kill the instant the checkpoint file is first touched by a save: a
+            // write that changed the file in place would be cut off half-way.
+            const path = checkpointFile(root);
+            const before = statSync(path).mtimeMs;
+            const deadline = Date.now() + 30_000;
+            while (statSync(path).mtimeMs === before && Date.now() < deadline) {
+              // Busy wait: a sleep would let the write finish.
+            }
           }
-        }
-        loop.child.kill("SIGKILL");
-        await loop.exited;
+          loop.child.kill("SIGKILL");
+          await loop.exited;
 
-        const acknowledged = loop.lines
-          .filter((line) => line.startsWith("{") && line.endsWith("}"))
-          .map(
-            (line) => JSON.parse(line) as { saved: number; revision: string },
-          );
-        const lastAcknowledged = acknowledged[acknowledged.length - 1];
-        expect(lastAcknowledged).toBeDefined();
+          const acknowledged = loop.lines
+            .filter((line) => line.startsWith("{") && line.endsWith("}"))
+            .map(
+              (line) => JSON.parse(line) as { saved: number; revision: string },
+            );
+          const lastAcknowledged = acknowledged[acknowledged.length - 1];
+          expect(lastAcknowledged).toBeDefined();
 
-        const provider = new FileSystemWorkflowCheckpointProvider({ root });
-        const stored = await provider.get({
-          workflowId: WORKFLOW_ID,
-          executionId: EXECUTION_ID,
-        });
-        expect(stored).toBeDefined();
-        // The stored checkpoint is the last acknowledged save, or the one that
-        // was committing when the process died; never an older or a torn one.
-        const candidates = [
-          lastAcknowledged?.revision,
-          await workflowCheckpointRevision(
-            withWorkflowCompleted(
-              await makeCheckpoint(
-                `loop-${(lastAcknowledged?.saved ?? 0) + 1}`,
+          const provider = new FileSystemWorkflowCheckpointProvider({ root });
+          const stored = await provider.get({
+            workflowId: WORKFLOW_ID,
+            executionId: EXECUTION_ID,
+          });
+          expect(stored).toBeDefined();
+          // The stored checkpoint is the last acknowledged save, or the one that
+          // was committing when the process died; never an older or a torn one.
+          const candidates = [
+            lastAcknowledged?.revision,
+            await workflowCheckpointRevision(
+              withWorkflowCompleted(
+                await makeCheckpoint(
+                  `loop-${(lastAcknowledged?.saved ?? 0) + 1}`,
+                ),
+                `loop-${(lastAcknowledged?.saved ?? 0) + 1}${padding}`,
+                1_700_000_001_000,
               ),
-              `loop-${(lastAcknowledged?.saved ?? 0) + 1}${padding}`,
-              1_700_000_001_000,
             ),
-          ),
-        ];
-        expect(candidates).toContain(stored?.revision as string);
-        const viaLoad = await provider.load({
-          context: CONTEXT,
-          workflowId: WORKFLOW_ID,
-          executionId: EXECUTION_ID,
-        });
-        expect(viaLoad).toEqual(stored?.checkpoint);
-      } finally {
-        // Each attempt leaves nothing behind: the loop is reaped and its
-        // directory (several 3 MiB files) removed before the next one starts.
-        await reaped(loop.child);
-        await removed(root);
-        roots.splice(roots.indexOf(root), 1);
+          ];
+          expect(candidates).toContain(stored?.revision as string);
+          const viaLoad = await provider.load({
+            context: CONTEXT,
+            workflowId: WORKFLOW_ID,
+            executionId: EXECUTION_ID,
+          });
+          expect(viaLoad).toEqual(stored?.checkpoint);
+        } finally {
+          // Each attempt leaves nothing behind: the loop is reaped and its
+          // directory (several 3 MiB files) removed before the next one starts.
+          await reaped(loop.child);
+          await removed(root);
+          roots.splice(roots.indexOf(root), 1);
+        }
       }
-    }
-  }, 300_000);
+    },
+    300_000,
+    process.platform === "win32",
+  );
 });
