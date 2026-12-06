@@ -222,11 +222,8 @@ describe("unknown driver options (step 0)", () => {
     (d) => d.name !== "ClaudeAgentSdkDriver",
   )) {
     test(`${driver.name}: an MCP option points at ClaudeAgentSdkDriver`, () => {
-      for (const key of [
-        "mcpServers",
-        "requiredMcpServers",
-        "mcpConnectTimeoutMs",
-      ]) {
+      // The Codex drivers take mcpServers and requiredMcpServers too.
+      for (const key of ["mcpConnectTimeoutMs"]) {
         const error = refusal(() =>
           driver.build({ ...driver.base, [key]: undefined }),
         );
@@ -246,8 +243,9 @@ describe("unknown driver options (step 0)", () => {
         expect(driver.keys).not.toContain(key);
       }
     }
+    expect(CLAUDE_AGENT_SDK_ONLY_KEYS.has("mcpConnectTimeoutMs")).toBe(true);
     for (const key of ["mcpServers", "requiredMcpServers"]) {
-      expect(CLAUDE_AGENT_SDK_ONLY_KEYS.has(key)).toBe(true);
+      expect(CLAUDE_AGENT_SDK_ONLY_KEYS.has(key)).toBe(false);
     }
   });
 

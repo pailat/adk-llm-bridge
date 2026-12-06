@@ -89,6 +89,7 @@ import {
   claudeToolEnvValues,
   readClaudeToolEnvSource,
 } from "./claude-tool-env.js";
+import { McpEvidence } from "./mcp-evidence.js";
 import {
   checkMcpSecretsEnforceable,
   hasMcpSecrets,
@@ -142,6 +143,7 @@ import {
   sandboxTempRoots,
   stringValue,
   validateDriverConfig,
+  worldWritableTempRoots,
 } from "./shared.js";
 import {
   type StrictBinaryCheck,
@@ -1153,9 +1155,21 @@ export class ClaudeAgentSdkDriver {
     // Every event leaves through the run's scrubber, which holds the MCP
     // secrets the run read; it is cleared when the run ends.
     const scrubber = new SecretScrubber();
+    // Images leave tool results here, before scrubbing, so base64 never
+    // reaches `scrubDeep`; an artifact's `data` is exempt from it, because a
+    // short secret form can occur inside valid base64 and would corrupt it.
+    const evidence = new McpEvidence();
     try {
-      for await (const event of this.#run(request, scrubber)) {
-        yield scrubber.scrubDeep(event).value;
+      for await (const raw of this.#run(request, scrubber)) {
+        const event = raw.type === "completed" ? evidence.finish(raw) : raw;
+        for (const out of evidence.process(event)) {
+          if (out.type === "artifact") {
+            const { data, ...rest } = out;
+            yield { ...scrubber.scrubDeep(rest).value, data };
+          } else {
+            yield scrubber.scrubDeep(out).value;
+          }
+        }
       }
     } finally {
       scrubber.clear();
@@ -2007,9 +2021,19 @@ export class ClaudeAgentSdkDriver {
     // permission callback the host's guard allows them (an `allowedTools`
     // entry next to `canUseTool` would make the SDK warn); without one, a
     // rule does.
+    // Declared MCP tools are approved the same way: with nobody to ask, the
+    // declaration (its `tools` list, and `readOnly` under a read-only policy)
+    // is the approval, or Claude Code would deny every call. The PreToolUse
+    // hook still denies the tools of undeclared servers.
     const allowedTools = request.requestPermission
       ? undefined
-      : plan.readOnlyWebTools;
+      : nonEmpty([
+          ...(plan.readOnlyWebTools ?? []),
+          ...declaredMcpAllowRules(
+            this.declaredMcpServers(),
+            request.permissions,
+          ),
+        ]);
     if (!plan.isolated) {
       return {
         tools: plan.tools,
@@ -3145,17 +3169,6 @@ class McpServerUnavailableError extends Error {
  * `ready`: the declared MCP servers are delivered before the user message.
  * When `ready` gives `false` the iterable ends without the message.
  */
-/**
- * World-writable temp directories that exist on this host (`/var/tmp`,
- * `/dev/shm`), canonical. A stdio server's command or path arguments there
- * could be replaced by any local user, the agent included.
- */
-function worldWritableTempRoots(): string[] {
-  return ["/var/tmp", "/dev/shm"]
-    .map((path) => canonicalPath(path, "/"))
-    .filter((path): path is string => path !== undefined);
-}
-
 function gatedPrompt(
   prompt: string | AsyncIterable<unknown>,
   ready: () => Promise<boolean>,
@@ -3342,6 +3355,38 @@ function withIsolationHook(
     onDenied: (toolName) => {
       if (!isExpectedClaudeTool(toolName, expectation)) onBlocked(toolName);
     },
+  });
+}
+
+function nonEmpty<T>(items: T[]): T[] | undefined {
+  return items.length > 0 ? items : undefined;
+}
+
+/**
+ * `allowedTools` rules for the declared MCP servers of a run nobody can be
+ * asked about: `mcp__<server>__<tool>` per listed tool, `mcp__<server>` for a
+ * server without a `tools` list. Under a read-only or `ask` policy (also when
+ * none is set) only the listed tools {@link readOnlyMcpToolAllowed} accepts.
+ */
+function declaredMcpAllowRules(
+  declared: readonly ExternalAgentMcpServerGrant[],
+  policy: ExternalAgentPermissionPolicy | undefined,
+): string[] {
+  // Without a callback nobody can answer an `ask`, so it gets what
+  // read-only gets: the listed tools of servers attested read-only.
+  const mode = policy?.mode ?? "read-only";
+  const readOnly = mode === "read-only" || mode === "ask";
+  const effective: ExternalAgentPermissionPolicy = { mode: "read-only" };
+  return declared.flatMap((server) => {
+    if (server.tools === undefined) {
+      return readOnly ? [] : [`mcp__${server.name}`];
+    }
+    return server.tools
+      .map((tool) => `mcp__${server.name}__${tool}`)
+      .filter(
+        (name) =>
+          !readOnly || readOnlyMcpToolAllowed(effective, name, declared),
+      );
   });
 }
 

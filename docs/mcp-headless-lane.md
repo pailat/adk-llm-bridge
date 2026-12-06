@@ -15,9 +15,10 @@ machine token, without handing the token to the agent. Two recipes:
 | Who holds the token | the bridge, for one run | a host proxy process |
 
 Prefer the loopback-proxy recipe for lanes that need resume (fix rounds) or
-must run with the network off. Both recipes apply to `ClaudeAgentSdkDriver`
-only: the other drivers have no `mcpServers` in this release, so a host
-refuses a lane on them whose `mcp` is not empty.
+must run with the network off. Both recipes apply to `ClaudeAgentSdkDriver`.
+`CodexCliDriver` and `CodexSdkDriver` take the same `mcpServers` (see
+[Codex agents](#codex-agents)); the other drivers have no `mcpServers`, so a
+host refuses a lane on them whose `mcp` is not empty.
 
 The behaviour on this page is checked on Linux, with a shell offered,
 against a fake HTTP MCP server on loopback (the token recipe runs with
@@ -384,3 +385,55 @@ uses the machine token's access. Narrow that:
 Adding a per-run token for the proxy as a `{ resolve }` header turns resume
 and the session store back off: any declared secret does. A token in the URL
 path is not a secret to the bridge and appears in the transcript.
+
+## Codex agents
+
+`CodexCliDriver` and `CodexSdkDriver` accept `mcpServers` and
+`requiredMcpServers` with the same server shapes and construction checks as
+the Claude driver, and `selectMcpServers(planAgent.mcp, registry)` feeds them
+the same way. This is the lane for a design pass that talks to a desktop tool
+on loopback (for example `http://127.0.0.1:3845/mcp`), which needs no
+`allowNetwork`.
+
+```ts
+const codex = new CodexAgent({
+  name: "design",
+  driverOptions: {
+    mcpServers: {
+      figma: {
+        type: "http",
+        url: "http://127.0.0.1:3845/mcp",
+        headers: {
+          // The host's own OAuth client keeps this token fresh.
+          Authorization: { resolve: () => oauth.accessToken(), prefix: "Bearer " },
+        },
+        tools: ["get_design_context", "get_screenshot"],
+      },
+    },
+    requiredMcpServers: ["figma"],
+  },
+});
+```
+
+Differences from Claude: `type: "sse"` is refused at construction
+(`EXTERNAL_AGENT_MCP_SERVER_INVALID`); the servers become Codex config
+overrides, not an SDK control message; and an access token is read once when
+the run starts, so a host whose OAuth token can expire mid-run should mint a
+token that outlives the run (or front the server with a loopback proxy that
+refreshes it). The host owns the OAuth flow: the bridge only calls the
+`resolve` function. See
+[Codex agents](external-agent-isolation.md#codex-mcp-servers).
+
+## The declaration is the approval in headless runs
+
+With no `requestPermission` on the run request nobody can answer a prompt, so
+a declared server's tools would be denied (Claude Code answers
+`CLAUDE_PERMISSION_DENIED`). `ClaudeAgentSdkDriver` therefore adds the
+declared servers' tools to `allowedTools`: `mcp__<server>__<tool>` for each
+listed tool, `mcp__<server>` for a server without a `tools` list. Under a
+`read-only` or `ask` policy, or no policy, only the listed tools of servers
+with `readOnly: true` are added. With a `requestPermission` callback the host decides, as before. The
+`PreToolUse` hook still denies the tools of undeclared servers and tools a
+declared server does not list. The Codex drivers do the same with
+`default_tools_approval_mode = "approve"`, since `codex exec` cancels any MCP
+call that would need approval.

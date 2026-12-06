@@ -1252,10 +1252,70 @@ const agent = new ClaudeAgent({
 });
 ```
 
-`mcpServers` and the value types are `@experimental`. Other drivers have no
-`mcpServers` option in 0.7.0; passing one throws
-`EXTERNAL_AGENT_OPTION_UNKNOWN` with a hint that it is supported only by
-`ClaudeAgentSdkDriver`.
+`mcpServers` and the value types are `@experimental`. `CodexCliDriver` and
+`CodexSdkDriver` take them too ([Codex](#codex-mcp-servers)); the other
+drivers have no `mcpServers` option, and passing one throws
+`EXTERNAL_AGENT_OPTION_UNKNOWN`.
+
+### Codex MCP servers
+
+`CodexCliDriver` and `CodexSdkDriver` accept `mcpServers` and
+`requiredMcpServers`, checked at construction with the same rules (names,
+URL grammar, secret literals, at most 16 servers, no `__`). `selectMcpServers`
+works for them as for Claude. What differs:
+
+- `type: "sse"` is refused (`EXTERNAL_AGENT_MCP_SERVER_INVALID`): Codex has no
+  SSE transport. `requiredMcpServers` must name a declared server. The SDK
+  driver also refuses a name set in both `mcpServers` and
+  `config.mcp_servers`, and a prebuilt `sdk` client.
+- Each server becomes config overrides (`-c key=value` for the CLI,
+  `configOverrides` for the SDK), never a secret:
+
+  | Declared | Codex config |
+  | --- | --- |
+  | stdio `command`, `args` | `mcp_servers.<n>.command`, `.args` (real paths, after the stdio checks) |
+  | stdio public `env` | `.env` |
+  | stdio secret `env` | `.env_vars` (names only); the value is in the Codex process env |
+  | http `url` | `.url` |
+  | `Authorization` secret with prefix `"Bearer "` | `.bearer_token_env_var = "ADK_BRIDGE_MCP_<NAME>_TOKEN"` |
+  | other secret header | `.env_http_headers` -> `ADK_BRIDGE_MCP_<NAME>_HEADER_<n>` |
+  | public header | `.http_headers` |
+  | `tools`, `timeoutMs` | `.enabled_tools`, `.tool_timeout_sec` |
+  | `requiredMcpServers` | `.required = true` |
+  | every declared server | `.default_tools_approval_mode = "approve"` |
+
+- Secrets are read when the run starts (after the other checks), added to
+  the run's scrubber, and set only in the Codex process environment. The agent's
+  shell does not inherit them: the run sets
+  `shell_environment_policy.exclude` to `ADK_BRIDGE_MCP_*` and any stdio
+  secret env name (and with `mcpServers` set, `shell_environment_policy` is a
+  pinned config key for the CLI's `args`, and a raw `config.shell_environment_policy`
+  of the SDK driver is refused; without `mcpServers` both stay yours). Events and thrown errors are scrubbed like Claude's. The
+  secret refusal rules of [When a secret is refused](#when-a-secret-is-refused)
+  apply with the Codex shell counted as offered; it counts as sandboxed
+  (the macOS exemption) unless the policy is `full-access`. That
+  exemption was measured for Claude Code's sandbox, and is assumed, not
+  measured, for Codex's: use `{ resolve }` and a run with no shell
+  access to the host process if that matters to you.
+- Network: declared servers are never disabled by the network policy, while
+  host-config servers that are not declared still are. An http server off
+  loopback needs `allowNetwork: true`
+  (`EXTERNAL_AGENT_MCP_SERVER_NETWORK_REQUIRED`); loopback http does not.
+  A host-config server with a declared name is refused (Codex merges config
+  tables, so host `env_vars`, headers or `command` could mix into the declared
+  server), whatever the network policy: with servers declared the run always
+  lists the host config, and a failed listing refuses the run
+  (`EXTERNAL_AGENT_MCP_SERVER_INVALID`) even with `allowUnenforcedNetwork`.
+- The declaration is the approval. `codex exec` cannot ask, so it cancels
+  every MCP call it would have to approve ("interactive approval is
+  unavailable in exec mode"; `auto` still cancels). The drivers set
+  `default_tools_approval_mode = "approve"` for each declared server; the
+  `tools` allowlist and the `readOnly` attestation are what bound it.
+- Codex runs MCP tools outside its sandbox and the bridge cannot gate single
+  calls, so a `read-only` policy takes only servers with `readOnly: true`
+  and a `tools` list; use `tools` (`enabled_tools`) to narrow a server.
+- The token is read once per run. The host owns OAuth: its `resolve` returns
+  a current access token, and a token that expires mid-run is not refreshed.
 
 ### Server options
 
@@ -1413,6 +1473,54 @@ the result carries `metadata.durationMs`. Tool spans carry
 `gcp.vertex.agent.external_agent.mcp_server`. The Codex SDK driver adds the
 same `metadata.mcp` to `mcp_tool_call` items. No server config is ever on an
 event or span.
+
+#### MCP call counts and image artifacts
+
+The Claude Agent SDK driver and both Codex drivers (SDK and CLI) report the
+run's MCP calls per server in `customMetadata.externalAgentRun.mcpToolCalls`
+(`{ [server]: { calls, errors, tools: { [tool]: n } } }`, absent when the run
+made no MCP call), counted from the `tool_call` and `tool_result` events with
+`metadata.mcp`. The Codex CLI driver's `maxToolEvents` cap drops events from
+the stream but not from these counts. The Claude CLI driver does not set
+`metadata.mcp` and reports neither.
+
+An image in a tool result (an MCP `{ type: "image", data, mimeType }` block, an
+Anthropic `{ type: "image", source: { type: "base64", media_type, data } }`
+block, or the same inside a Codex `mcp_tool_call` `result.content`) becomes an
+`artifact` event right after its `tool_result`:
+`{ type: "artifact", kind: "image", mimeType, data, bytes, sha256, toolCallId,
+source: { server?, tool } }`. In the `tool_result`, the image is replaced by
+`{ type: "image", artifact: <sha256>, mimeType, bytes }`, so the base64 is not
+carried twice. Only `image/png`, `image/jpeg`, `image/webp` and `image/gif`
+with valid base64 are taken; any other image block stays as it was. An image
+over 8 MiB decoded, or past 32 images in a run, gets no artifact: its
+reference has `omitted: "size"` or `omitted: "count"` and no `artifact`, and
+one `EXTERNAL_AGENT_ARTIFACT_OMITTED` warning is logged per run.
+`externalAgentRun.artifacts` is `{ images }`, the number emitted, plus
+`omitted: { size?, count? }` when images were left out by a cap. A host should
+then record the run's evidence as incomplete, not as a pass. The secret
+scrubber leaves an artifact's `data` alone, on both the Claude and the Codex
+drivers (a short secret form can occur in valid base64), and scrubs every
+other field, so a secret drawn in a screenshot is not redacted. A tool result
+that says it failed (`is_error` or `isError` true) counts as an error even on a
+completed item. A `data` string over the size ceiling is not copied.
+
+`ExternalAgent` turns an `artifact` event into an ADK event with
+`customMetadata.externalAgentArtifact` (`kind`, `mimeType`, `bytes`, `sha256`,
+`toolCallId`, `source`), so a host that only lists evidence never reads the
+bytes. The event is never a final response and never carries history bytes:
+
+- With an artifact service on the runner, the image is saved as
+  `external-agent/<sha256>.<ext>` (an `inlineData` part, `customMetadata`
+  with `source` and `toolCallId`) and the event has no content, only
+  `actions.artifactDelta` (`{ filename: version }`). Load it with the artifact
+  service.
+- Without one, the `inlineData` part rides a `partial: true` event: the runner
+  neither persists it nor treats it as final, so a later `LlmAgent` never
+  resends the image.
+
+A child process cannot print an `artifact` line, or a `completed` line with
+`mcpToolCalls` or `artifacts`; they are dropped.
 
 A child process may print a stdout line that is already shaped like a bridge
 event (`output`, `tool_call`, `tool_result`). Its `metadata` object is kept

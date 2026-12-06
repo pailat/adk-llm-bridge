@@ -593,8 +593,12 @@ declared ones; the confirmation guard denies every other MCP tool without
 `allowNetwork: true`. The driver checks each declared server and keeps its
 secrets out of the agent; see
 [Host MCP servers and secrets](external-agent-isolation.md#host-mcp-servers-and-secrets).
-Other drivers have no `mcpServers` in this release: a host should refuse a
-lane on them whose `mcp` is not empty.
+`CodexCliDriver` and `CodexSdkDriver` take the same `mcpServers` (and
+`selectMcpServers`), with `sse` refused and Codex config overrides in place of
+the SDK control message; see
+[Codex MCP servers](external-agent-isolation.md#codex-mcp-servers). Other
+drivers have no `mcpServers`: a host should refuse a lane on them whose `mcp`
+is not empty.
 
 ## JSON Schema
 

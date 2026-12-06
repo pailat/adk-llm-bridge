@@ -16,12 +16,20 @@ import type { ExternalAgentPermissionPolicy } from "../permissions/schema.js";
 import { CODEX_PROVIDER } from "../provider/codex.js";
 import type { AgentRuntimeCapabilities } from "../runtime/capabilities.js";
 import { classifyRecoverable } from "../runtime/error-classification.js";
+import type { ClaudeMcpServer } from "./claude-mcp-servers.js";
 import {
   type CodexMcpLister,
   codexApprovalsReviewerOverrides,
   codexMcpDisableOverrides,
   listCodexMcpServers,
 } from "./codex-mcp.js";
+import {
+  type CheckedCodexMcpServers,
+  type CodexMcpRunPlan,
+  checkCodexMcpOptions,
+  planCodexMcpRun,
+  scrubbedRun,
+} from "./codex-mcp-servers.js";
 import {
   codexBridgeEnvelope,
   normalizeCodexJsonlEvent,
@@ -32,6 +40,7 @@ import { buildCodexEnv } from "./codex-run-env.js";
 import {
   type CodexSdkClientLike,
   type CodexSdkInput,
+  type CodexSdkThreadEvent,
   type CodexSdkThreadLike,
   runCodexTurn,
 } from "./codex-sdk.js";
@@ -41,6 +50,8 @@ import {
   validateLaunchConfig,
 } from "./launch.js";
 import { collectTail, type LineSource, readLines } from "./lines.js";
+import { McpEvidence } from "./mcp-evidence.js";
+import { SecretScrubber } from "./mcp-secrets.js";
 import {
   assertModelOption,
   assertNoModelOverride,
@@ -76,6 +87,7 @@ import {
 } from "./spawn.js";
 import {
   assertNoPinnedArgOverride,
+  findPinnedArgOverride,
   type PinnedFlags,
   SubprocessJsonlDriver,
 } from "./subprocess-jsonl.js";
@@ -497,6 +509,30 @@ export interface CodexCliDriverConfig {
    * run's environment and working directory.
    */
   listMcpServers?: CodexMcpLister;
+  /**
+   * MCP servers the run's Codex process loads, by name: the same shapes and
+   * checks as `ClaudeAgentSdkDriver`'s `mcpServers`, except that `sse` is
+   * refused (Codex has no SSE transport). Each becomes
+   * `-c mcp_servers.<name>.*` overrides: `command`, `args`, `env` and `env_vars`
+   * (stdio), or `url`, `http_headers`, `env_http_headers` and
+   * `bearer_token_env_var` (http), plus `enabled_tools` (from `tools`) and
+   * `tool_timeout_sec` (from `timeoutMs`).
+   *
+   * Declared servers are not turned off by the network policy; host-config
+   * servers that are not declared still are. An http server off loopback
+   * needs `allowNetwork: true` (`EXTERNAL_AGENT_MCP_SERVER_NETWORK_REQUIRED`).
+   * Secrets (`{ resolve }`, `{ env }`) are read when the run starts and
+   * reach Codex only through its process environment, under
+   * `ADK_BRIDGE_MCP_<NAME>_TOKEN` (an `Authorization` header with prefix
+   * `"Bearer "`), `ADK_BRIDGE_MCP_<NAME>_HEADER_<n>` (other headers) or
+   * their own name (stdio env); `shell_environment_policy.exclude` keeps
+   * them from the agent's shell, and events are scrubbed. Under a
+   * `read-only` policy every server must be `readOnly: true`. A host-config
+   * server of the same name is refused while the network is off.
+   */
+  mcpServers?: Readonly<Record<string, ClaudeMcpServer>>;
+  /** Names in `mcpServers` that Codex must start (`required = true`). */
+  requiredMcpServers?: string[];
 }
 
 /** How to install the Codex CLI, for the missing-dependency error. */
@@ -552,6 +588,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
   readonly #allowUnenforcedNetwork: boolean;
   readonly #allowUnenforcedPaths: boolean;
   readonly #listMcpServers?: CodexMcpLister;
+  readonly #mcp: CheckedCodexMcpServers;
   readonly #model: string | undefined;
 
   /**
@@ -612,6 +649,28 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       config.requireExplicitModel ?? false,
       MODEL_ALIAS_DENYLIST.codex,
     );
+    const mcp = checkCodexMcpOptions("CodexCliDriver", config);
+    // With declared servers the driver sets `shell_environment_policy.exclude`
+    // (the secret variables stay out of the agent's shell), so a later `-c`
+    // for that table must not replace it. Without them it stays the user's.
+    if (
+      mcp.servers.length > 0 &&
+      !(config.allowPolicyOverrideArgs ?? false) &&
+      config.args !== undefined
+    ) {
+      const clash = findPinnedArgOverride(config.args, {
+        flags: [],
+        configFlags: CODEX_CLI_PINNED_FLAGS.configFlags ?? [],
+        configKeys: ["shell_environment_policy"],
+        booleanShortFlags: CODEX_CLI_PINNED_FLAGS.booleanShortFlags ?? [],
+      });
+      if (clash !== undefined) {
+        throw new ExternalAgentPolicyError(
+          EXTERNAL_AGENT_OPTION_UNSUPPORTED,
+          `CodexCliDriver: the args entry "${clash}" sets shell_environment_policy, which the driver sets itself when mcpServers is set (it excludes the MCP secret variables from the agent's shell), so the run would not keep them out. Remove the entry, drop mcpServers, or build the driver with allowPolicyOverrideArgs: true to pass it anyway.`,
+        );
+      }
+    }
     super({
       providerId: CODEX_PROVIDER.id,
       command:
@@ -632,6 +691,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     this.#allowUnenforcedNetwork = config.allowUnenforcedNetwork ?? false;
     this.#allowUnenforcedPaths = config.allowUnenforcedPaths ?? false;
     this.#listMcpServers = config.listMcpServers;
+    this.#mcp = mcp;
     this.#model = model;
   }
 
@@ -671,6 +731,16 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
    */
   async *run(
     request: ExternalAgentRunRequest,
+  ): AsyncIterable<ExternalAgentEvent> {
+    // Every event leaves through the run's scrubber, which holds the MCP
+    // secrets once they are read.
+    const scrubber = new SecretScrubber();
+    yield* scrubbedRun(scrubber, this.#run(request, scrubber));
+  }
+
+  async *#run(
+    request: ExternalAgentRunRequest,
+    scrubber: SecretScrubber,
   ): AsyncIterable<ExternalAgentEvent> {
     const signal = resolveAbortSignal(request);
     if (signal?.aborted) {
@@ -731,6 +801,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
       lister:
         this.#listMcpServers ??
         ((options) => listCodexMcpServers(options, this.#spawn)),
+      declaredNames: this.#mcp.servers.map((server) => server.name),
       allowUnenforcedNetwork: this.#allowUnenforcedNetwork,
       runtime: "Codex CLI",
       commandNotFound: codexCliMissing,
@@ -738,6 +809,24 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     if (mcp.refusal) {
       yield* refuse(mcp.refusal);
       return;
+    }
+    let plan: CodexMcpRunPlan;
+    try {
+      plan = await planCodexMcpRun({
+        driver: "CodexCliDriver",
+        mcp: this.#mcp,
+        request,
+        driverEnv: this.#env,
+        childEnv: env,
+        ...(signal ? { signal } : {}),
+        scrubber,
+      });
+    } catch (error) {
+      if (error instanceof ExternalAgentPolicyError) {
+        yield* refuse(error);
+        return;
+      }
+      throw error;
     }
     if (signal?.aborted) {
       return;
@@ -749,53 +838,68 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     };
     // The one run loop lives in `runCodexTurn`: this driver only supplies a
     // client whose threads run `codex exec --json`.
-    const client = this.#client(request, launch, env, mcp.overrides);
+    const client = this.#client(request, launch, { ...env, ...plan.env }, [
+      ...mcp.overrides,
+      ...plan.overrides,
+    ]);
     const toolStarts = new Map<string, number>();
     let toolCount = 0;
+    // `maxToolEvents` caps the events reported, not the evidence: the counts
+    // and the images are taken before the cap drops anything.
+    const evidence = new McpEvidence();
+    const capToolEvents = (
+      normalized: ExternalAgentEvent,
+      event: CodexSdkThreadEvent,
+    ): ExternalAgentEvent[] => {
+      if (normalized.type === "tool_call") {
+        if (toolCount >= this.#maxToolEvents) return [];
+        toolCount++;
+        if (normalized.callId) toolStarts.set(normalized.callId, Date.now());
+        normalized.metadata = {
+          ...normalized.metadata,
+          shortArgs: JSON.stringify(normalized.input)?.slice(0, 240),
+        };
+      }
+      if (normalized.type === "tool_result") {
+        const start = normalized.callId
+          ? toolStarts.get(normalized.callId)
+          : undefined;
+        if (start === undefined && toolCount >= this.#maxToolEvents) return [];
+        const lateCall =
+          start === undefined
+            ? normalizeCodexJsonlEvent({ ...event, type: "item.started" })
+            : undefined;
+        if (lateCall?.type === "tool_call") {
+          // Its result is already counted as the call.
+          evidence.skip(lateCall);
+          toolCount++;
+          lateCall.metadata = {
+            ...lateCall.metadata,
+            shortArgs: JSON.stringify(lateCall.input)?.slice(0, 240),
+          };
+        }
+        normalized.metadata = {
+          ...normalized.metadata,
+          ...(start === undefined ? {} : { durationMs: Date.now() - start }),
+        };
+        if (normalized.callId) toolStarts.delete(normalized.callId);
+        return lateCall?.type === "tool_call"
+          ? [lateCall, normalized]
+          : [normalized];
+      }
+      return [normalized];
+    };
     yield* runCodexTurn({
       request,
       open: () => ({ client, threadOptions: {} }),
       // The process keeps no thread: every run is a new `codex exec`.
       stateKey: undefined,
+      evidence,
       normalize: (event) => {
         const normalized = normalizeCodexTransportEvent(event);
         if (!normalized) return [];
-        if (normalized.type === "tool_call") {
-          if (toolCount >= this.#maxToolEvents) return [];
-          toolCount++;
-          if (normalized.callId) toolStarts.set(normalized.callId, Date.now());
-          normalized.metadata = {
-            ...normalized.metadata,
-            shortArgs: JSON.stringify(normalized.input)?.slice(0, 240),
-          };
-        }
-        if (normalized.type === "tool_result") {
-          const start = normalized.callId
-            ? toolStarts.get(normalized.callId)
-            : undefined;
-          if (start === undefined && toolCount >= this.#maxToolEvents)
-            return [];
-          const lateCall =
-            start === undefined
-              ? normalizeCodexJsonlEvent({ ...event, type: "item.started" })
-              : undefined;
-          if (lateCall?.type === "tool_call") {
-            toolCount++;
-            lateCall.metadata = {
-              ...lateCall.metadata,
-              shortArgs: JSON.stringify(lateCall.input)?.slice(0, 240),
-            };
-          }
-          normalized.metadata = {
-            ...normalized.metadata,
-            ...(start === undefined ? {} : { durationMs: Date.now() - start }),
-          };
-          if (normalized.callId) toolStarts.delete(normalized.callId);
-          return lateCall?.type === "tool_call"
-            ? [lateCall, normalized]
-            : [normalized];
-        }
-        return [normalized];
+        const [first, ...artifacts] = evidence.process(normalized);
+        return [...(first ? capToolEvents(first, event) : []), ...artifacts];
       },
       describeError: (error) => cliErrorEvent(error),
       endOnAbort: true,

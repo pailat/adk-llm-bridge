@@ -1230,10 +1230,13 @@ describe("guard and hooks", () => {
     expect(decision?.behavior).toBe("deny");
   });
 
-  test("declared tools are never pre-approved", async () => {
+  test("headless, only the declared listed tools are pre-approved", async () => {
     const { options } = await preToolUse("mcp__docs__search");
     const allowed = (options?.allowedTools ?? []) as string[];
-    expect(allowed.some((name) => name.startsWith("mcp__docs__"))).toBe(false);
+    expect(allowed.filter((name) => name.startsWith("mcp__"))).toEqual([
+      "mcp__docs__search",
+      "mcp__docs__read_page",
+    ]);
   });
 
   test("declaredMcpServers() gives the guard names, tools and readOnly only", () => {
@@ -1791,6 +1794,57 @@ describe("a declared secret keeps the transcript off disk", () => {
       driverOf(sdk, { mcpServers: envServer }).buildOptions(request())
         .persistSession,
     ).toBe(false);
+  });
+
+  describe("headless approval (no requestPermission)", () => {
+    const servers = {
+      acme_design: {
+        type: "stdio" as const,
+        command: "/bin/echo",
+        tools: ["get_screenshot"],
+        readOnly: true,
+      },
+      acme_write: {
+        type: "stdio" as const,
+        command: "/bin/echo",
+        tools: ["put_file"],
+      },
+      acme_all: { type: "http" as const, url: "http://127.0.0.1:7801/mcp" },
+    };
+    const optionsFor = (extra: Partial<ExternalAgentRunRequest>) =>
+      driverOf(fakeSdk().sdk, { mcpServers: servers }).buildOptions(
+        request(extra),
+      );
+
+    test("the declaration is the approval: listed tools, or the server", () => {
+      const allowed = optionsFor({}).allowedTools ?? [];
+      expect(allowed).toContain("mcp__acme_design__get_screenshot");
+      expect(allowed).toContain("mcp__acme_write__put_file");
+      expect(allowed).toContain("mcp__acme_all");
+    });
+
+    test("under read-only only listed tools of readOnly servers", () => {
+      const allowed =
+        optionsFor({ permissions: { mode: "read-only" } }).allowedTools ?? [];
+      expect(allowed).toContain("mcp__acme_design__get_screenshot");
+      expect(allowed).not.toContain("mcp__acme_write__put_file");
+      expect(allowed).not.toContain("mcp__acme_all");
+    });
+
+    test("ask without requestPermission approves like read-only", () => {
+      const allowed =
+        optionsFor({ permissions: { mode: "ask" } }).allowedTools ?? [];
+      expect(allowed).toContain("mcp__acme_design__get_screenshot");
+      expect(allowed).not.toContain("mcp__acme_write__put_file");
+      expect(allowed).not.toContain("mcp__acme_all");
+    });
+
+    test("with requestPermission the host decides", () => {
+      const allowed =
+        optionsFor({ requestPermission: async () => ({ behavior: "allow" }) })
+          .allowedTools ?? [];
+      expect(allowed.some((tool) => tool.startsWith("mcp__acme"))).toBe(false);
+    });
   });
 
   test("without a secret the SDK default stays (key absent)", () => {

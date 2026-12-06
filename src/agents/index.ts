@@ -53,9 +53,12 @@ export type {
   ClaudeMcpServer,
   ClaudeMcpServerCommon,
   ClaudeMcpStdioServer,
+  McpHttpServer,
   McpPublicValue,
   McpSecretRef,
   McpSecretResolver,
+  McpServer,
+  McpStdioServer,
   McpValue,
 } from "./driver/claude-mcp-servers.js";
 export { selectMcpServers } from "./driver/claude-mcp-servers.js";
@@ -139,9 +142,12 @@ export {
   ExternalAgentPolicyError,
 } from "./driver/policy-errors.js";
 export type {
+  ExternalAgentArtifactCounts,
+  ExternalAgentArtifactEvent,
   ExternalAgentCompletedEvent,
   ExternalAgentErrorEvent,
   ExternalAgentEvent,
+  ExternalAgentMcpServerCalls,
   ExternalAgentModelInfo,
   ExternalAgentModelUsage,
   ExternalAgentOutputEvent,
@@ -153,6 +159,9 @@ export type {
   ExternalAgentUsage,
 } from "./events.js";
 export {
+  EXTERNAL_AGENT_ARTIFACT_MAX_BYTES,
+  EXTERNAL_AGENT_ARTIFACT_MAX_IMAGES,
+  EXTERNAL_AGENT_ARTIFACT_METADATA_KEY,
   EXTERNAL_AGENT_CHILD_METADATA_KEY,
   EXTERNAL_AGENT_CONFIRMATION_UNUSED,
   EXTERNAL_AGENT_ERROR,

@@ -338,6 +338,8 @@ export function bridgeEvent(
     case "started":
     case "completed":
     case "state_delta":
+    // Evidence is the driver's own: a child line cannot forge an artifact.
+    case "artifact":
       return "drop";
     case "output":
       if (typeof value.content !== "string") return notBridge;
@@ -785,4 +787,15 @@ export function sandboxTempRoots(
         .filter((path): path is string => path !== undefined),
     ),
   ];
+}
+
+/**
+ * World-writable temp directories that exist on this host (`/var/tmp`,
+ * `/dev/shm`), canonical. A stdio server's command or path arguments there
+ * could be replaced by any local user, the agent included.
+ */
+export function worldWritableTempRoots(): string[] {
+  return ["/var/tmp", "/dev/shm"]
+    .map((path) => canonicalPath(path, "/"))
+    .filter((path): path is string => path !== undefined);
 }

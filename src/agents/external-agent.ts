@@ -47,6 +47,7 @@ import {
   toolResponseTitle,
 } from "./event-titles.js";
 import {
+  EXTERNAL_AGENT_ARTIFACT_METADATA_KEY,
   EXTERNAL_AGENT_CONFIRMATION_UNUSED,
   EXTERNAL_AGENT_ERROR,
   EXTERNAL_AGENT_MODEL_METADATA_KEY,
@@ -1227,7 +1228,10 @@ export class ExternalAgent extends BaseAgent<ExternalAgentConfig> {
               toolGateway.resetFinalAnswer();
             }
           }
-          const adkEvent = this.toAdkEvent(event, context);
+          const adkEvent =
+            event.type === "artifact"
+              ? await this.saveArtifactEvent(event, context)
+              : this.toAdkEvent(event, context);
           tracer.onDriverEvent(event, adkEvent);
           if (adkEvent) {
             if (event.type === "output" && !event.partial) {
@@ -1474,6 +1478,29 @@ export class ExternalAgent extends BaseAgent<ExternalAgentConfig> {
           customMetadata: metadataForExternalEvent(this.name, event),
           timestamp: event.timestamp,
         });
+      case "artifact":
+        return createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          branch: context.branch,
+          // Without an artifact service the image rides as `inlineData` of a
+          // partial event: ADK does not treat it as a final response and the
+          // runner does not persist it, so it never reaches session history.
+          // The rest is in customMetadata (see `saveArtifactEvent` for the
+          // saved form), so a host can list the evidence without the bytes.
+          partial: true,
+          content: {
+            role: "model",
+            parts: [
+              { inlineData: { mimeType: event.mimeType, data: event.data } },
+            ],
+          },
+          customMetadata: {
+            ...metadataForExternalEvent(this.name, event),
+            [EXTERNAL_AGENT_ARTIFACT_METADATA_KEY]: artifactMetadata(event),
+          },
+          timestamp: event.timestamp,
+        });
       case "state_delta":
         return createEvent({
           invocationId: context.invocationId,
@@ -1486,6 +1513,50 @@ export class ExternalAgent extends BaseAgent<ExternalAgentConfig> {
       case "started":
       case "completed":
         return undefined;
+    }
+  }
+
+  /**
+   * The ADK event of an `artifact` event. With an artifact service on the
+   * invocation context the image is saved (`external-agent/<sha256>.<ext>`)
+   * and the event carries no content, only `actions.artifactDelta` and the
+   * metadata, so no bytes enter session history or later model requests.
+   * Without one, or when saving fails, it is the partial `inlineData` event
+   * of {@link toAdkEvent}.
+   */
+  private async saveArtifactEvent(
+    event: Extract<ExternalAgentEvent, { type: "artifact" }>,
+    context: InvocationContext,
+  ): Promise<Event | undefined> {
+    const fallback = this.toAdkEvent(event, context);
+    const service = context.artifactService;
+    if (!service || !fallback) return fallback;
+    const filename = `external-agent/${artifactFileStem(event.sha256)}.${ARTIFACT_EXTENSIONS[event.mimeType] ?? "bin"}`;
+    try {
+      const version = await service.saveArtifact({
+        filename,
+        artifact: {
+          inlineData: { mimeType: event.mimeType, data: event.data },
+        },
+        customMetadata: {
+          source: event.source,
+          ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+        },
+      });
+      return createEvent({
+        invocationId: context.invocationId,
+        author: this.name,
+        branch: context.branch,
+        actions: createEventActions({ artifactDelta: { [filename]: version } }),
+        customMetadata: fallback.customMetadata ?? {},
+        timestamp: event.timestamp,
+      });
+    } catch (error) {
+      warn(
+        "EXTERNAL_AGENT_ARTIFACT_SAVE_FAILED",
+        `${this.name}: saving an artifact failed (${error instanceof Error ? error.message : String(error)}); it is reported on a partial event instead.`,
+      );
+      return fallback;
     }
   }
 
@@ -1857,6 +1928,8 @@ function withRunReport(
     ...(modelCosts.length > 0
       ? { costByModelUsd: Object.fromEntries(modelCosts) }
       : {}),
+    ...(completed.mcpToolCalls ? { mcpToolCalls: completed.mcpToolCalls } : {}),
+    ...(completed.artifacts ? { artifacts: completed.artifacts } : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(scope ? { scope } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
@@ -1901,6 +1974,8 @@ function hasRunReport(completed: ExternalAgentCompletedEvent): boolean {
       (usage) => usage.totalCostUsd !== undefined,
     ) ||
     completed.numTurns !== undefined ||
+    completed.mcpToolCalls !== undefined ||
+    completed.artifacts !== undefined ||
     Boolean(completed.sessionId)
   );
 }
@@ -1927,6 +2002,8 @@ function readableExternalEventTitle(
       return toolCallTitle(agentName, event.name, event.input);
     case "tool_result":
       return toolResponseTitle(agentName, event.name, event.result);
+    case "artifact":
+      return `${agentName}: ${event.source.tool} ${event.kind}`;
     case "state_delta":
       return `${agentName}: state update`;
     case "started":
@@ -2018,5 +2095,31 @@ function addUsedModels(
     ...(driver.requireExplicitModel === true && unexpected.length > 0
       ? { warnings: ["UNEXPECTED_MODEL"] as ["UNEXPECTED_MODEL"] }
       : {}),
+  };
+}
+
+const ARTIFACT_EXTENSIONS: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+/** A file-name-safe form of the content hash a driver reports. */
+function artifactFileStem(sha256: string): string {
+  return sha256.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "artifact";
+}
+
+/** The `externalAgentArtifact` metadata of an artifact event: no bytes. */
+function artifactMetadata(
+  event: Extract<ExternalAgentEvent, { type: "artifact" }>,
+): Record<string, unknown> {
+  return {
+    kind: event.kind,
+    mimeType: event.mimeType,
+    bytes: event.bytes,
+    sha256: event.sha256,
+    ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+    source: event.source,
   };
 }
