@@ -12,8 +12,8 @@ import {
   CodexCliDriver,
   type CodexCliSpawn,
 } from "../../../src/agents/driver/codex-cli.js";
-import { CodexSdkDriver } from "../../../src/agents/driver/codex-sdk.js";
 import { tomlString } from "../../../src/agents/driver/codex-mcp-servers.js";
+import { CodexSdkDriver } from "../../../src/agents/driver/codex-sdk.js";
 import { mcpSecretHost } from "../../../src/agents/driver/mcp-secrets.js";
 import {
   CODEX_CLI_OPTION_KEYS,
@@ -418,7 +418,7 @@ describe("CLI argv", () => {
   });
 
   test("DEL and control characters are escaped in TOML strings", () => {
-    expect(tomlString("a\u007fb\u0001c\td\"e")).toBe(
+    expect(tomlString('a\u007fb\u0001c\td"e')).toBe(
       String.raw`"a\u007Fb\u0001c\td\"e"`,
     );
   });

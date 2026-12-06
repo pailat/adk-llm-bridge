@@ -423,3 +423,17 @@ token that outlives the run (or front the server with a loopback proxy that
 refreshes it). The host owns the OAuth flow: the bridge only calls the
 `resolve` function. See
 [Codex agents](external-agent-isolation.md#codex-mcp-servers).
+
+## The declaration is the approval in headless runs
+
+With no `requestPermission` on the run request nobody can answer a prompt, so
+a declared server's tools would be denied (Claude Code answers
+`CLAUDE_PERMISSION_DENIED`). `ClaudeAgentSdkDriver` therefore adds the
+declared servers' tools to `allowedTools`: `mcp__<server>__<tool>` for each
+listed tool, `mcp__<server>` for a server without a `tools` list. Under a
+`read-only` policy only the listed tools of servers with `readOnly: true` are
+added. With a `requestPermission` callback the host decides, as before. The
+`PreToolUse` hook still denies the tools of undeclared servers and tools a
+declared server does not list. The Codex drivers do the same with
+`default_tools_approval_mode = "approve"`, since `codex exec` cancels any MCP
+call that would need approval.

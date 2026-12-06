@@ -870,6 +870,8 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
             ? normalizeCodexJsonlEvent({ ...event, type: "item.started" })
             : undefined;
         if (lateCall?.type === "tool_call") {
+          // Its result is already counted as the call.
+          evidence.skip(lateCall);
           toolCount++;
           lateCall.metadata = {
             ...lateCall.metadata,

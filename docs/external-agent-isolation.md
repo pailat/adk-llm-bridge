@@ -1282,13 +1282,15 @@ works for them as for Claude. What differs:
   | public header | `.http_headers` |
   | `tools`, `timeoutMs` | `.enabled_tools`, `.tool_timeout_sec` |
   | `requiredMcpServers` | `.required = true` |
+  | every declared server | `.default_tools_approval_mode = "approve"` |
 
 - Secrets are read when the run starts (after the other checks), added to
   the run's scrubber, and set only in the Codex process environment. The agent's
   shell does not inherit them: the run sets
   `shell_environment_policy.exclude` to `ADK_BRIDGE_MCP_*` and any stdio
-  secret env name (and `shell_environment_policy` is a pinned config key for
-  the CLI's `args`). Events and thrown errors are scrubbed like Claude's. The
+  secret env name (and with `mcpServers` set, `shell_environment_policy` is a
+  pinned config key for the CLI's `args`, and a raw `config.shell_environment_policy`
+  of the SDK driver is refused; without `mcpServers` both stay yours). Events and thrown errors are scrubbed like Claude's. The
   secret refusal rules of [When a secret is refused](#when-a-secret-is-refused)
   apply with the Codex shell counted as offered; it counts as sandboxed
   (the macOS exemption) unless the policy is `full-access`. That
@@ -1299,9 +1301,16 @@ works for them as for Claude. What differs:
   host-config servers that are not declared still are. An http server off
   loopback needs `allowNetwork: true`
   (`EXTERNAL_AGENT_MCP_SERVER_NETWORK_REQUIRED`); loopback http does not.
-  While the network is off, a host-config server with a declared name is
-  refused (Codex merges config tables). With `allowNetwork: true` the host
-  config is not listed, so keep declared names distinct from it.
+  A host-config server with a declared name is refused (Codex merges config
+  tables, so host `env_vars`, headers or `command` could mix into the declared
+  server), whatever the network policy: with servers declared the run always
+  lists the host config, and a failed listing refuses the run
+  (`EXTERNAL_AGENT_MCP_SERVER_INVALID`) even with `allowUnenforcedNetwork`.
+- The declaration is the approval. `codex exec` cannot ask, so it cancels
+  every MCP call it would have to approve ("interactive approval is
+  unavailable in exec mode"; `auto` still cancels). The drivers set
+  `default_tools_approval_mode = "approve"` for each declared server; the
+  `tools` allowlist and the `readOnly` attestation are what bound it.
 - Codex runs MCP tools outside its sandbox and the bridge cannot gate single
   calls, so a `read-only` policy takes only servers with `readOnly: true`
   and a `tools` list; use `tools` (`enabled_tools`) to narrow a server.
@@ -1488,15 +1497,28 @@ over 8 MiB decoded, or past 32 images in a run, gets no artifact: its
 reference has `omitted: "size"` or `omitted: "count"` and no `artifact`, and
 one `EXTERNAL_AGENT_ARTIFACT_OMITTED` warning is logged per run.
 `externalAgentRun.artifacts` is `{ images }`, the number emitted. The secret
-scrubber leaves an artifact's `data` alone (a short secret form can occur in
-valid base64), so a secret drawn in a screenshot is not redacted.
+scrubber leaves an artifact's `data` alone, on both the Claude and the Codex
+drivers (a short secret form can occur in valid base64), and scrubs every
+other field, so a secret drawn in a screenshot is not redacted. A tool result
+that says it failed (`is_error` or `isError` true) counts as an error even on a
+completed item. A `data` string over the size ceiling is not copied.
 
-`ExternalAgent` turns an `artifact` event into an ADK event with one
-`inlineData` part (`mimeType`, base64 `data`) and
+`ExternalAgent` turns an `artifact` event into an ADK event with
 `customMetadata.externalAgentArtifact` (`kind`, `mimeType`, `bytes`, `sha256`,
-`toolCallId`, `source`): a host that only lists evidence reads the metadata
-and never the bytes. A child process cannot print an `artifact` line; it is
-dropped.
+`toolCallId`, `source`), so a host that only lists evidence never reads the
+bytes. The event is never a final response and never carries history bytes:
+
+- With an artifact service on the runner, the image is saved as
+  `external-agent/<sha256>.<ext>` (an `inlineData` part, `customMetadata`
+  with `source` and `toolCallId`) and the event has no content, only
+  `actions.artifactDelta` (`{ filename: version }`). Load it with the artifact
+  service.
+- Without one, the `inlineData` part rides a `partial: true` event: the runner
+  neither persists it nor treats it as final, so a later `LlmAgent` never
+  resends the image.
+
+A child process cannot print an `artifact` line, or a `completed` line with
+`mcpToolCalls` or `artifacts`; they are dropped.
 
 A child process may print a stdout line that is already shaped like a bridge
 event (`output`, `tool_call`, `tool_result`). Its `metadata` object is kept

@@ -244,14 +244,21 @@ describe("scrubbedRun and artifact data", () => {
       timestamp: 1,
     } as ExternalAgentArtifactEvent;
     const out = await collect(
-      scrubbedRun(scrubber, (async function* () {
-        yield artifact;
-        yield { type: "output", content: `see ${secret}` } as never;
-      })()),
+      scrubbedRun(
+        scrubber,
+        (async function* () {
+          yield artifact;
+          yield { type: "output", content: `see ${secret}` } as never;
+        })(),
+      ),
     );
     const first = out[0] as ExternalAgentArtifactEvent;
     expect(first.data).toBe(data);
-    expect(createHash("sha256").update(Buffer.from(first.data, "base64")).digest("hex")).toBe(first.sha256);
+    expect(
+      createHash("sha256")
+        .update(Buffer.from(first.data, "base64"))
+        .digest("hex"),
+    ).toBe(first.sha256);
     expect(first.toolCallId).not.toContain(secret);
     expect(JSON.stringify(out[1])).not.toContain(secret);
   });

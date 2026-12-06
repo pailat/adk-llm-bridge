@@ -21,6 +21,14 @@ const IMAGE_MIME_TYPES = new Set([
   "image/gif",
 ]);
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+/** Base64 with the whitespace a producer may wrap it in; tested in place. */
+const BASE64_WRAPPED = /^[A-Za-z0-9+/\s]*={0,2}\s*$/;
+/**
+ * The longest raw `data` string looked at: the base64 of the size cap, plus
+ * slack for line breaks. A longer string is never copied or stripped.
+ */
+const MAX_RAW_DATA_CHARS =
+  Math.ceil((EXTERNAL_AGENT_ARTIFACT_MAX_BYTES * 4) / 3) + 64 * 1024;
 /** How deep in a tool result image blocks are looked for. */
 const MAX_DEPTH = 6;
 
@@ -41,6 +49,10 @@ export class McpEvidence {
   readonly #servers = new Map<string, ExternalAgentMcpServerCalls>();
   readonly #counted = new Set<string>();
   readonly #resolved = new Set<string>();
+  /** Events this instance returned: processing one again is a no-op. */
+  readonly #seen = new WeakSet<object>();
+  /** Calls without an id that no result has closed yet. */
+  #anonymousOpen = 0;
   #images = 0;
   #warned = false;
 
@@ -51,6 +63,21 @@ export class McpEvidence {
    * references), followed by one `artifact` event per image taken.
    */
   process(event: ExternalAgentEvent): ExternalAgentEvent[] {
+    if (this.#seen.has(event)) return [event];
+    const out = this.#process(event);
+    for (const emitted of out) this.#seen.add(emitted);
+    return out;
+  }
+
+  /**
+   * Marks an event the driver made up from an already counted one (a call
+   * synthesized for a late result), so it is never counted again.
+   */
+  skip(event: ExternalAgentEvent): void {
+    this.#seen.add(event);
+  }
+
+  #process(event: ExternalAgentEvent): ExternalAgentEvent[] {
     if (event.type === "tool_call") {
       this.#count(event, false);
       return [event];
@@ -103,8 +130,19 @@ export class McpEvidence {
     const mcp = mcpOf(event.metadata);
     if (!mcp) return;
     const entry = this.#entry(mcp.server);
-    if (!event.callId || !this.#counted.has(event.callId)) {
-      if (event.callId) this.#counted.add(event.callId);
+    let counts: boolean;
+    if (event.callId) {
+      counts = !this.#counted.has(event.callId);
+      this.#counted.add(event.callId);
+    } else if (result && this.#anonymousOpen > 0) {
+      // The result of an anonymous call already counted.
+      this.#anonymousOpen--;
+      counts = false;
+    } else {
+      counts = true;
+      if (!result) this.#anonymousOpen++;
+    }
+    if (counts) {
       entry.calls++;
       entry.tools[mcp.tool] = (entry.tools[mcp.tool] ?? 0) + 1;
     }
@@ -155,7 +193,14 @@ export class McpEvidence {
       const next = this.#rewrite(item, depth + 1, emit);
       if (next !== item) {
         copy ??= { ...record };
-        copy[key] = next;
+        // `defineProperty`: a plain assignment of a `__proto__` key would
+        // set the prototype of the copy instead of the data.
+        Object.defineProperty(copy, key, {
+          value: next,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
     return copy ?? value;
@@ -175,15 +220,25 @@ export class McpEvidence {
     }
     const mimeType = mimeRaw.trim().toLowerCase();
     if (!IMAGE_MIME_TYPES.has(mimeType)) return undefined;
+    if (dataRaw.length > MAX_RAW_DATA_CHARS) {
+      // Over the ceiling: no copy, and only base64 is dropped from the
+      // result; any other string is left as it is.
+      if (!BASE64_WRAPPED.test(dataRaw)) return undefined;
+      const bytes = Math.floor((dataRaw.length * 3) / 4);
+      this.#warnOmitted(
+        `an image of about ${bytes} bytes is over the size cap`,
+      );
+      return { type: "image", mimeType, bytes, omitted: "size" };
+    }
     const data = dataRaw.replace(/\s+/g, "");
     if (data.length === 0 || data.length % 4 !== 0) return undefined;
+    if (!BASE64.test(data)) return undefined;
     const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
     const bytes = (data.length / 4) * 3 - padding;
     if (bytes > EXTERNAL_AGENT_ARTIFACT_MAX_BYTES) {
       this.#warnOmitted(`an image of ${bytes} bytes is over the size cap`);
       return { type: "image", mimeType, bytes, omitted: "size" };
     }
-    if (!BASE64.test(data)) return undefined;
     if (this.#images >= EXTERNAL_AGENT_ARTIFACT_MAX_IMAGES) {
       this.#warnOmitted("the run is past the image count cap");
       return { type: "image", mimeType, bytes, omitted: "count" };
@@ -222,6 +277,15 @@ function mcpOf(
     : undefined;
 }
 
-function failed(event: { error?: string; metadata?: Record<string, unknown> }) {
-  return event.error !== undefined || event.metadata?.status === "failed";
+function failed(event: {
+  error?: string;
+  result?: unknown;
+  metadata?: Record<string, unknown>;
+}) {
+  if (event.error !== undefined || event.metadata?.status === "failed") {
+    return true;
+  }
+  // An MCP result can report its own failure on a completed item.
+  const result = asRecord(event.result);
+  return result.is_error === true || result.isError === true;
 }
