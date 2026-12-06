@@ -139,9 +139,8 @@ for (const [stream, message] of (["stdout", "stderr"] as const).flatMap(
       yield '{"type":"thread.started","thread_id":"acme-thread"}\n';
       if (stream === "stdout") {
         yield `${JSON.stringify({ type: "error", message })}\n`;
-      } else {
-        yield '{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":6}}\n';
       }
+      yield '{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":6}}\n';
       await exited.promise;
     }
     const driver = new CodexCliDriver({
@@ -178,9 +177,7 @@ for (const [stream, message] of (["stdout", "stderr"] as const).flatMap(
       {
         type: "completed",
         exitCode: 1,
-        ...(stream === "stderr"
-          ? { usage: { inputTokens: 20, outputTokens: 6 } }
-          : {}),
+        usage: { inputTokens: 20, outputTokens: 6 },
       },
     ]);
   });
@@ -299,4 +296,81 @@ test("startupTimeoutMs is validated", () => {
       "startupTimeoutMs",
     );
   }
+});
+
+function silentRun(
+  child: Record<string, unknown>,
+  config: { killGraceMs?: number } = {},
+) {
+  const driver = new CodexCliDriver({
+    startupTimeoutMs: 20,
+    ...config,
+    spawn: (_command, args) =>
+      (args.includes("mcp")
+        ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+        : child) as never,
+  });
+  return Array.fromAsync(
+    driver.run({
+      provider: CODEX_PROVIDER,
+      context: { input: "Acme fixture" } as unknown as InvocationContext,
+      instruction: "Acme fixture",
+      abortSignal: AbortSignal.timeout(4000),
+    }),
+  );
+}
+
+test("a startup deadline escalates to SIGKILL when SIGTERM is ignored", async () => {
+  const exited = Promise.withResolvers<number>();
+  const kills: string[] = [];
+  const events = await silentRun(
+    {
+      stdout: (async function* () {
+        await exited.promise;
+        yield "\n";
+      })(),
+      exited: exited.promise,
+      kill: (signal?: string) => {
+        kills.push(signal ?? "");
+        if (signal === "SIGKILL") {
+          exited.resolve(137);
+        }
+      },
+    },
+    { killGraceMs: 10 },
+  );
+  expect(kills).toEqual(["SIGTERM", "SIGKILL"]);
+  expect(events.at(-2)).toMatchObject({ code: "CODEX_CLI_STARTUP_TIMEOUT" });
+});
+
+test("a startup deadline ends the run when stdout never closes", async () => {
+  const started = Date.now();
+  const events = await silentRun(
+    {
+      stdout: (async function* () {
+        await new Promise(() => {});
+        yield "\n";
+      })(),
+      exited: new Promise(() => {}),
+    },
+    { killGraceMs: 0 },
+  );
+  expect(Date.now() - started).toBeLessThan(3000);
+  expect(events.slice(-2)).toMatchObject([
+    { type: "error", code: "CODEX_CLI_STARTUP_TIMEOUT" },
+    { type: "completed", exitCode: 1 },
+  ]);
+});
+
+test("unrecognized JSONL does not satisfy the startup deadline", async () => {
+  const exited = Promise.withResolvers<number>();
+  const events = await silentRun({
+    stdout: (async function* () {
+      yield '{"type":"acme.unknown"}\n';
+      await exited.promise;
+    })(),
+    exited: exited.promise,
+    kill: () => exited.resolve(143),
+  });
+  expect(events.at(-2)).toMatchObject({ code: "CODEX_CLI_STARTUP_TIMEOUT" });
 });

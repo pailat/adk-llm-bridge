@@ -70,6 +70,7 @@ import {
 } from "./shared.js";
 import {
   BatchCommandRefusedError,
+  DEFAULT_KILL_GRACE_MS,
   spawnSubprocess,
   superviseSubprocess,
 } from "./spawn.js";
@@ -846,6 +847,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
             supervisor,
             options?.signal,
             this.#startupTimeoutMs,
+            this.#killGraceMs ?? DEFAULT_KILL_GRACE_MS,
           ),
         };
       },
@@ -1111,17 +1113,29 @@ async function* readCodexCliEvents(
   supervisor: { markExited(): void; release(): void },
   signal: AbortSignal | undefined,
   startupTimeoutMs: number,
+  killGraceMs: number,
 ): AsyncGenerator<Record<string, unknown>> {
   const bridge = (event: ExternalAgentEvent) => codexBridgeEnvelope(event);
   let failure: ExternalAgentErrorEvent | undefined;
+  // After a failure, stdout gets the kill grace plus a second to flush
+  // buffered usage; a stream still open then is abandoned.
+  const abandoned = Promise.withResolvers<typeof STDOUT_ABANDONED>();
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   const stopWith = (code: string, message: string) => {
-    failure ??= {
+    if (failure) {
+      return;
+    }
+    failure = {
       type: "error",
       code,
       message,
       recoverable: false,
       timestamp: Date.now(),
     };
+    drainTimer = setTimeout(
+      () => abandoned.resolve(STDOUT_ABANDONED),
+      killGraceMs + 1000,
+    );
     supervisor.release();
   };
   const startupTimer = setTimeout(() => {
@@ -1150,42 +1164,53 @@ async function* readCodexCliEvents(
     stderrPromise.catch(() => {});
 
     if (child.stdout) {
-      for await (const line of readLines(child.stdout)) {
-        if (signal?.aborted) {
-          return;
-        }
-        if (line.trim().length === 0) {
-          continue;
-        }
-        const parsed = parseJson(line);
-        if (!parsed.ok) {
-          warnNonJsonLine(line);
-          continue;
-        }
-        const event = normalizeCodexJsonlEvent(parsed.value);
-        if (!event) {
-          continue;
-        }
-        clearTimeout(startupTimer);
-        if (event.type === "completed") {
-          // Keep its usage for the final `completed`.
-          if (event.usage) {
-            usage = event.usage;
-          }
-          continue;
-        }
-        // A killed child may still have usage buffered on stdout.
-        if (failure) {
-          continue;
-        }
-        if (event.type === "error") {
-          if (isCodeModeHostOpeningFailure(event.message)) {
-            stopWith("CODEX_TOOL_HOST_FAILURE", event.message);
+      const lines = readLines(child.stdout)[Symbol.asyncIterator]();
+      try {
+        for (;;) {
+          const next = await Promise.race([lines.next(), abandoned.promise]);
+          if (next === STDOUT_ABANDONED || next.done) {
             break;
           }
-          errored = true;
+          const line = next.value;
+          if (signal?.aborted) {
+            return;
+          }
+          if (line.trim().length === 0) {
+            continue;
+          }
+          const parsed = parseJson(line);
+          if (!parsed.ok) {
+            warnNonJsonLine(line);
+            continue;
+          }
+          const event = normalizeCodexJsonlEvent(parsed.value);
+          if (!event) {
+            continue;
+          }
+          clearTimeout(startupTimer);
+          if (event.type === "completed") {
+            // Keep its usage for the final `completed`.
+            if (event.usage) {
+              usage = event.usage;
+            }
+            continue;
+          }
+          // A killed child may still have usage buffered on stdout.
+          if (failure) {
+            continue;
+          }
+          if (event.type === "error") {
+            if (isCodeModeHostOpeningFailure(event.message)) {
+              stopWith("CODEX_TOOL_HOST_FAILURE", event.message);
+              continue;
+            }
+            errored = true;
+          }
+          yield parsed.value as Record<string, unknown>;
         }
-        yield parsed.value as Record<string, unknown>;
+      } finally {
+        // Do not wait: a stream held open by a stray process never settles.
+        lines.return?.(undefined).catch(() => {});
       }
     }
     if (!failure) {
@@ -1263,9 +1288,12 @@ async function* readCodexCliEvents(
     throw new CodexTransportFault(error);
   } finally {
     clearTimeout(startupTimer);
+    clearTimeout(drainTimer);
     supervisor.release();
   }
 }
+
+const STDOUT_ABANDONED = Symbol("stdout abandoned");
 
 // Match Codex's own gRPC startup diagnostic on its diagnostic channels.
 // Tool output and assistant text can contain the same words.
