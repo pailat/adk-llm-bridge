@@ -4,4 +4,4 @@
 
 ### Fixed
 
-- Let a headless `ClaudeAgentSdkDriver` run (no `requestPermission`) call the tools of its declared MCP servers: they were denied with `CLAUDE_PERMISSION_DENIED`. The driver now adds `mcp__<server>__<tool>` (or `mcp__<server>` without a `tools` list) to `allowedTools`; under `read-only`, only listed tools of `readOnly` servers. This affects the existing Claude SDK MCP lane: the declaration is the approval in headless runs. Undeclared servers stay denied.
+- Let a headless `ClaudeAgentSdkDriver` run (no `requestPermission`) call the tools of its declared MCP servers: they were denied with `CLAUDE_PERMISSION_DENIED`. The driver now adds `mcp__<server>__<tool>` (or `mcp__<server>` without a `tools` list) to `allowedTools`; under `read-only` or `ask` (or no policy), only listed tools of `readOnly` servers. This affects the existing Claude SDK MCP lane: the declaration is the approval in headless runs. Undeclared servers stay denied.
