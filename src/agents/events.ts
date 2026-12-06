@@ -109,6 +109,12 @@ export interface ExternalAgentMcpServerCalls {
 export interface ExternalAgentArtifactCounts {
   /** Image artifacts emitted (not the omitted ones). */
   images: number;
+  /**
+   * Images left out because of the per-image size cap (`size`) or the
+   * per-run count cap (`count`). Present only when some were left out: the
+   * evidence of the run is then incomplete.
+   */
+  omitted?: { size?: number; count?: number };
 }
 
 /**

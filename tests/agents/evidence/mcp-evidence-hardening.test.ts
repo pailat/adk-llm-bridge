@@ -190,3 +190,38 @@ test("calls without ids are paired within their own server", () => {
   expect(counts?.acme_a?.calls).toBe(1);
   expect(counts?.acme_b?.calls).toBe(1);
 });
+
+describe("omitted images in the run report", () => {
+  const shot = (data: string, callId: string) =>
+    result(
+      { content: [{ type: "image", mimeType: "image/png", data }] },
+      {},
+      callId,
+    );
+
+  test("an image over the size cap marks the evidence incomplete", () => {
+    const evidence = new McpEvidence();
+    evidence.process(shot("A".repeat(12 * 1024 * 1024), "c1"));
+    expect(completedOf(evidence).artifacts).toEqual({
+      images: 0,
+      omitted: { size: 1 },
+    });
+  });
+
+  test("images past the count cap are counted as omitted", () => {
+    const evidence = new McpEvidence();
+    for (let index = 0; index < 34; index++) {
+      evidence.process(shot(tinyPngBase64(index), `c${index}`));
+    }
+    expect(completedOf(evidence).artifacts).toEqual({
+      images: 32,
+      omitted: { count: 2 },
+    });
+  });
+
+  test("a run with every image kept has no omitted field", () => {
+    const evidence = new McpEvidence();
+    evidence.process(shot(tinyPngBase64(), "c1"));
+    expect(completedOf(evidence).artifacts).toEqual({ images: 1 });
+  });
+});

@@ -267,7 +267,10 @@ describe("Claude SDK MCP evidence", () => {
       expect(result.result.filter((r) => r.omitted === "count")).toHaveLength(
         2,
       );
-      expect(completed(events).artifacts).toEqual({ images: 32 });
+      expect(completed(events).artifacts).toEqual({
+        images: 32,
+        omitted: { count: 2 },
+      });
       expect(warnings).toHaveBeenCalledTimes(1);
     } finally {
       warnings.mockRestore();

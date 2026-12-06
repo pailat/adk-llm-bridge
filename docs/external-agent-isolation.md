@@ -1496,7 +1496,9 @@ with valid base64 are taken; any other image block stays as it was. An image
 over 8 MiB decoded, or past 32 images in a run, gets no artifact: its
 reference has `omitted: "size"` or `omitted: "count"` and no `artifact`, and
 one `EXTERNAL_AGENT_ARTIFACT_OMITTED` warning is logged per run.
-`externalAgentRun.artifacts` is `{ images }`, the number emitted. The secret
+`externalAgentRun.artifacts` is `{ images }`, the number emitted, plus
+`omitted: { size?, count? }` when images were left out by a cap. A host should
+then record the run's evidence as incomplete, not as a pass. The secret
 scrubber leaves an artifact's `data` alone, on both the Claude and the Codex
 drivers (a short secret form can occur in valid base64), and scrubs every
 other field, so a secret drawn in a screenshot is not redacted. A tool result

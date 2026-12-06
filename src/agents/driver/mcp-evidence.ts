@@ -53,6 +53,7 @@ export class McpEvidence {
   /** Calls without an id that no result has closed yet. */
   readonly #anonymousOpen = new Map<string, number>();
   #images = 0;
+  readonly #omitted: { size?: number; count?: number } = {};
   #warned = false;
 
   /**
@@ -105,7 +106,13 @@ export class McpEvidence {
 
   /** `completed` with the run's MCP counts and artifact count, when any. */
   finish(event: ExternalAgentCompletedEvent): ExternalAgentCompletedEvent {
-    if (this.#servers.size === 0 && this.#images === 0) return event;
+    if (
+      this.#servers.size === 0 &&
+      this.#images === 0 &&
+      Object.keys(this.#omitted).length === 0
+    ) {
+      return event;
+    }
     return {
       ...event,
       ...(this.#servers.size > 0
@@ -118,7 +125,16 @@ export class McpEvidence {
             ),
           }
         : {}),
-      ...(this.#images > 0 ? { artifacts: { images: this.#images } } : {}),
+      ...(this.#images > 0 || Object.keys(this.#omitted).length > 0
+        ? {
+            artifacts: {
+              images: this.#images,
+              ...(Object.keys(this.#omitted).length > 0
+                ? { omitted: { ...this.#omitted } }
+                : {}),
+            },
+          }
+        : {}),
     };
   }
 
@@ -229,6 +245,7 @@ export class McpEvidence {
       this.#warnOmitted(
         `an image of about ${bytes} bytes is over the size cap`,
       );
+      this.#omit("size");
       return { type: "image", mimeType, bytes, omitted: "size" };
     }
     const data = dataRaw.replace(/\s+/g, "");
@@ -238,10 +255,12 @@ export class McpEvidence {
     const bytes = (data.length / 4) * 3 - padding;
     if (bytes > EXTERNAL_AGENT_ARTIFACT_MAX_BYTES) {
       this.#warnOmitted(`an image of ${bytes} bytes is over the size cap`);
+      this.#omit("size");
       return { type: "image", mimeType, bytes, omitted: "size" };
     }
     if (this.#images >= EXTERNAL_AGENT_ARTIFACT_MAX_IMAGES) {
       this.#warnOmitted("the run is past the image count cap");
+      this.#omit("count");
       return { type: "image", mimeType, bytes, omitted: "count" };
     }
     this.#images++;
@@ -250,6 +269,10 @@ export class McpEvidence {
       .digest("hex");
     emit({ mimeType, data, bytes, sha256 });
     return { type: "image", artifact: sha256, mimeType, bytes };
+  }
+
+  #omit(reason: "size" | "count"): void {
+    this.#omitted[reason] = (this.#omitted[reason] ?? 0) + 1;
   }
 
   #warnOmitted(reason: string): void {
