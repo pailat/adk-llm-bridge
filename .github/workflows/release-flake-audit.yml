@@ -1,0 +1,35 @@
+name: Release 0.7.6 flake audit
+on:
+  push:
+    branches: ["agent/release-audit-0.7.6"]
+
+permissions:
+  contents: read
+
+jobs:
+  release-flake-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 165
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 25bc4c2c4472df9b90f0d638083492d61e4ffa18
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Verify release candidate and host
+        run: |
+          test "$(git rev-parse HEAD)" = 25bc4c2c4472df9b90f0d638083492d61e4ffa18
+          test "$(cat /proc/sys/kernel/yama/ptrace_scope)" -ge 1
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Repeat the complete suite 20 times
+        env:
+          FLAKE_AUDIT_DIR: ${{ runner.temp }}/flake-audit
+        run: |
+          set -o pipefail
+          bun scripts/flake-audit.ts --runs 20 | tee -a "$GITHUB_STEP_SUMMARY"
