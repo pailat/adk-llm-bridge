@@ -31,6 +31,13 @@ observed. `metadata.failureKind` distinguishes `infrastructure` (for example a
 gRPC code-mode host timeout) from `command` failures. A standalone host timeout
 error uses `CODEX_TOOL_HOST_FAILURE`. No rollout files are read.
 
+The CLI driver stops Codex with `CODEX_TOOL_HOST_FAILURE` as soon as stdout or
+stderr reports that the code-mode host failed to open or that its executable
+was not found. Usage that Codex already reported is kept on the final
+`completed` event. A launch that emits no recognized JSONL event within
+`startupTimeoutMs` (default 30000) is stopped with `CODEX_CLI_STARTUP_TIMEOUT`.
+After the first event, only the caller's deadline bounds the turn.
+
 `maxToolEvents` caps the number of reported tool calls per run, retaining the
 matching results for admitted calls. Zero suppresses tool events; omission
 leaves them unlimited. This caps reporting, not the agent's actual tool use.

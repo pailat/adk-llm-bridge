@@ -114,6 +114,7 @@ export const CODEX_CLI_OPTION_KEYS = Object.freeze([
   "requireExplicitModel",
   "skipGitRepoCheck",
   "spawn",
+  "startupTimeoutMs",
 ] as const);
 
 /** Keys of `FxCliDriverConfig`. */
