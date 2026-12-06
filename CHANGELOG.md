@@ -6,6 +6,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-06
+
+### Added
+
+- Accept `mcpServers` and `requiredMcpServers` on `CodexCliDriver` and `CodexSdkDriver`, with the same server shapes, construction checks and secret rules as `ClaudeAgentSdkDriver` (`selectMcpServers` feeds them too; neutral type aliases `McpServer`, `McpHttpServer` and `McpStdioServer` are exported). Each server becomes Codex config overrides (`mcp_servers.<name>.url`, `.command`, `.args`, `.env`, `.enabled_tools`, `.tool_timeout_sec`, `.required`). A secret never reaches argv or config: it is read when the run starts and set only in the Codex process environment (`bearer_token_env_var` for an `Authorization` secret with prefix `"Bearer "`, `env_http_headers` for other secret headers, `env_vars` for stdio secrets), is excluded from the agent's shell through `shell_environment_policy.exclude`, and is scrubbed from events. Declared servers are not turned off by the network policy; an off-loopback server needs `allowNetwork: true`, and `type: "sse"` is refused because Codex has no SSE transport. With `mcpServers` set, `shell_environment_policy` is a config key the CLI's `args` cannot set and the SDK driver's raw `config` cannot contain. Each declared server gets `default_tools_approval_mode="approve"`, because `codex exec` cancels every MCP call it would have to approve. A host-config server with a declared name is refused whatever the network policy, and a failed listing refuses the run while servers are declared.
+- Report MCP tool calls per server in `customMetadata.externalAgentRun.mcpToolCalls` (`calls`, `errors` and calls per tool) for the Claude Agent SDK and Codex drivers. The Codex CLI driver's `maxToolEvents` cap does not reduce the counts. The Codex CLI driver now sets `metadata.mcp` on `mcp_tool_call` events.
+- Return images from tool results as `artifact` events (`ExternalAgentArtifactEvent`): PNG, JPEG, WebP and GIF, up to 8 MiB each and 32 per run. The `tool_result` keeps a small `{ type: "image", artifact: <sha256>, ... }` reference instead of the base64, and `externalAgentRun.artifacts` counts them. `ExternalAgent` surfaces each one as an ADK event with `customMetadata.externalAgentArtifact` and no history bytes: with an artifact service the image is saved as `external-agent/<sha256>.<ext>` and the event carries only `actions.artifactDelta`; without one the `inlineData` rides a `partial: true` event, which is neither final nor persisted. The Codex scrubber leaves an artifact's `data` alone, an MCP result with `is_error`/`isError` counts as an error, and a very long `data` string is checked before it is copied.
+- Report images left out by the size or count cap in `externalAgentRun.artifacts.omitted`, so a host can mark the evidence incomplete.
+
+### Fixed
+
+- Keep Claude's provider-reported cost per model in `customMetadata.externalAgentRun.costByModelUsd`, including single-model runs. The report's scope applies to both the total and the model breakdown.
+- Report `usage.byModel` for every Claude run, single-model runs included, and the matching `by_model` telemetry attribute.
+- Let a headless `ClaudeAgentSdkDriver` run (no `requestPermission`) call the tools of its declared MCP servers: they were denied with `CLAUDE_PERMISSION_DENIED`. The driver now adds `mcp__<server>__<tool>` (or `mcp__<server>` without a `tools` list) to `allowedTools`; under `read-only` or `ask` (or no policy), only listed tools of `readOnly` servers. This affects the existing Claude SDK MCP lane: the declaration is the approval in headless runs. Undeclared servers stay denied.
+- End a Codex CLI run with `CODEX_TOOL_HOST_FAILURE` as soon as Codex reports a code-mode host session opening failure or a missing code-mode host executable. Stop the subprocess and preserve any usage already reported.
+- End a silent Codex startup with `CODEX_CLI_STARTUP_TIMEOUT`. The startup deadline defaults to 30 seconds and can be set through `startupTimeoutMs`. This changes behavior: a launch that used to stay quiet for longer than 30 seconds before its first JSONL event now fails, so raise the option for slow cold starts. After a failure, stdout gets the kill grace plus one second to flush buffered usage, and is then abandoned so a stream held open cannot hang the run.
+
 ## [0.7.6] - 2026-12-06
 
 ### Fixed
@@ -3017,6 +3034,7 @@ upgrade from 0.5.3.
 - `scripts/build.ts` and `scripts/fix-declaration-imports.mjs` (superseded by
   `bunup`, which emits correct ESM import specifiers).
 
+[0.7.7]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.7
 [0.7.6]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.6
 [0.7.5]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.5
 [0.7.4]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.4
