@@ -5,7 +5,13 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -406,7 +412,10 @@ describe("CLI argv", () => {
     );
     const run = state.runs[0];
     const overrides = overridesOf(run?.args ?? []);
-    expect(overrides).toContain('mcp_servers.local.command="/bin/echo"');
+    // The command is passed as its real path (`/bin` is a link on many Linux hosts).
+    expect(overrides).toContain(
+      `mcp_servers.local.command=${JSON.stringify(realpathSync("/bin/echo"))}`,
+    );
     expect(overrides).toContain('mcp_servers.local.args=["--stdio"]');
     expect(overrides).toContain('mcp_servers.local.env={"ACME_MODE"="fast"}');
     expect(overrides).toContain('mcp_servers.local.env_vars=["ACME_API_KEY"]');
