@@ -165,9 +165,18 @@ export type ClaudeMcpServer = ClaudeMcpHttpServer | ClaudeMcpStdioServer;
  * @experimental
  */
 export type McpServer = ClaudeMcpServer;
-/** @experimental */
+/**
+ * An MCP server over HTTP for any driver that accepts `mcpServers`.
+ *
+ * @experimental
+ */
 export type McpHttpServer = ClaudeMcpHttpServer;
-/** @experimental */
+/**
+ * An MCP server started as a child process, for any driver that accepts
+ * `mcpServers`.
+ *
+ * @experimental
+ */
 export type McpStdioServer = ClaudeMcpStdioServer;
 
 /**

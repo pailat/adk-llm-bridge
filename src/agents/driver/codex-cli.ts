@@ -512,8 +512,8 @@ export interface CodexCliDriverConfig {
   /**
    * MCP servers the run's Codex process loads, by name: the same shapes and
    * checks as `ClaudeAgentSdkDriver`'s `mcpServers`, except that `sse` is
-   * refused (Codex has no SSE transport). Each becomes `-c
-   * mcp_servers.<name>.*` overrides: `command`, `args`, `env` and `env_vars`
+   * refused (Codex has no SSE transport). Each becomes
+   * `-c mcp_servers.<name>.*` overrides: `command`, `args`, `env` and `env_vars`
    * (stdio), or `url`, `http_headers`, `env_http_headers` and
    * `bearer_token_env_var` (http), plus `enabled_tools` (from `tools`) and
    * `tool_timeout_sec` (from `timeoutMs`).

@@ -241,9 +241,9 @@ export const EXTERNAL_AGENT_ARTIFACT_METADATA_KEY = "externalAgentArtifact";
  * An image a tool returned, taken out of its `tool_result`.
  *
  * @remarks
- * Drivers read image blocks from tool results (MCP `{ type: "image", data,
- * mimeType }` and Anthropic `{ type: "image", source: { type: "base64",
- * media_type, data } }`), emit one artifact per image right after the result,
+ * Drivers read image blocks from tool results (MCP image content with
+ * `data` and `mimeType`, and Anthropic image blocks with a base64 `source`),
+ * emit one artifact per image right after the result,
  * and replace the image in the result with a reference
  * `{ type: "image", artifact: <sha256>, mimeType, bytes }` so the base64 is
  * not carried twice. Only `image/png`, `image/jpeg`, `image/webp` and
