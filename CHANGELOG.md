@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-06
+
+### Fixed
+
+- Retry a blocked Windows checkpoint-lock rename within the configured lock wait budget and keep the filesystem error if that budget expires.
+
 ## [0.7.5] - 2026-12-03
 
 ### Added
@@ -3005,6 +3011,7 @@ upgrade from 0.5.3.
 - `scripts/build.ts` and `scripts/fix-declaration-imports.mjs` (superseded by
   `bunup`, which emits correct ESM import specifiers).
 
+[0.7.6]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.6
 [0.7.5]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.5
 [0.7.4]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.4
 [0.7.3]: https://github.com/pailat/adk-llm-bridge/releases/tag/v0.7.3
