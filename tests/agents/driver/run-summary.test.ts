@@ -316,6 +316,13 @@ describe("Claude CLI driver", () => {
         outputTokens: 2,
         totalCostUsd: 0.001,
         scope: "run",
+        byModel: {
+          "claude-haiku-5-5": {
+            inputTokens: 5,
+            outputTokens: 2,
+            totalCostUsd: 0.001,
+          },
+        },
       },
       numTurns: 1,
       durationMs: 900,
@@ -486,14 +493,24 @@ describe("claudeResultSummary with a previous result", () => {
   test("subtracts the previous cumulative counters, scope run", () => {
     expect(claudeResultSummary(usage(6768, 0.75), usage(3366, 0.25))).toEqual({
       model: "m",
-      usage: { cacheReadInputTokens: 3402, totalCostUsd: 0.5, scope: "run" },
+      usage: {
+        cacheReadInputTokens: 3402,
+        totalCostUsd: 0.5,
+        scope: "run",
+        byModel: { m: { cacheReadInputTokens: 3402, totalCostUsd: 0.5 } },
+      },
     });
   });
 
   test("a counter that went down reports the session total, scope session", () => {
     expect(claudeResultSummary(usage(10, 0.5), usage(50, 0.25))).toEqual({
       model: "m",
-      usage: { cacheReadInputTokens: 10, totalCostUsd: 0.5, scope: "session" },
+      usage: {
+        cacheReadInputTokens: 10,
+        totalCostUsd: 0.5,
+        scope: "session",
+        byModel: { m: { cacheReadInputTokens: 10, totalCostUsd: 0.5 } },
+      },
     });
     expect(claudeResultSummary(usage(60, 0.125), usage(50, 0.25))).toEqual({
       model: "m",
@@ -501,6 +518,7 @@ describe("claudeResultSummary with a previous result", () => {
         cacheReadInputTokens: 60,
         totalCostUsd: 0.125,
         scope: "session",
+        byModel: { m: { cacheReadInputTokens: 60, totalCostUsd: 0.125 } },
       },
     });
   });
@@ -508,11 +526,21 @@ describe("claudeResultSummary with a previous result", () => {
   test("without previous, a resumed run is scope session and a fresh one scope run", () => {
     expect(claudeResultSummary(usage(10, 0.5), undefined, true)).toEqual({
       model: "m",
-      usage: { cacheReadInputTokens: 10, totalCostUsd: 0.5, scope: "session" },
+      usage: {
+        cacheReadInputTokens: 10,
+        totalCostUsd: 0.5,
+        scope: "session",
+        byModel: { m: { cacheReadInputTokens: 10, totalCostUsd: 0.5 } },
+      },
     });
     expect(claudeResultSummary(usage(10, 0.5))).toEqual({
       model: "m",
-      usage: { cacheReadInputTokens: 10, totalCostUsd: 0.5, scope: "run" },
+      usage: {
+        cacheReadInputTokens: 10,
+        totalCostUsd: 0.5,
+        scope: "run",
+        byModel: { m: { cacheReadInputTokens: 10, totalCostUsd: 0.5 } },
+      },
     });
   });
 });
@@ -546,7 +574,12 @@ describe("claudeResultSummary previous edge cases", () => {
         { modelUsage: { a: { outputTokens: 7, costUSD: 0.5 } } },
         { modelUsage: { b: { outputTokens: 99, costUSD: 0.25 } } },
       ).usage,
-    ).toEqual({ outputTokens: 7, totalCostUsd: 0.5, scope: "session" });
+    ).toEqual({
+      outputTokens: 7,
+      totalCostUsd: 0.5,
+      scope: "session",
+      byModel: { a: { outputTokens: 7, totalCostUsd: 0.5 } },
+    });
   });
 
   test("a counter missing in previous means no usable baseline", () => {
@@ -555,7 +588,12 @@ describe("claudeResultSummary previous edge cases", () => {
         { modelUsage: { a: { outputTokens: 7, inputTokens: 3 } } },
         { modelUsage: { a: { outputTokens: 2 } } },
       ).usage,
-    ).toEqual({ outputTokens: 7, inputTokens: 3, scope: "session" });
+    ).toEqual({
+      outputTokens: 7,
+      inputTokens: 3,
+      scope: "session",
+      byModel: { a: { outputTokens: 7, inputTokens: 3 } },
+    });
     expect(claudeResultSummary({ total_cost_usd: 0.5 }, {}).usage).toEqual({
       totalCostUsd: 0.5,
       scope: "session",

@@ -123,3 +123,254 @@ test("standalone tool-host failures have a distinct code", () => {
     ),
   ).toMatchObject({ type: "error", code: "CODEX_TOOL_HOST_FAILURE" });
 });
+
+const HOST_FAILURES = [
+  "gRPC code-mode host timed out waiting for session opening response",
+  "failed to spawn code-mode host /opt/acme/codex-code-mode-host: host executable was not found",
+];
+for (const [stream, message] of (["stdout", "stderr"] as const).flatMap(
+  (stream) => HOST_FAILURES.map((message) => [stream, message] as const),
+)) {
+  test(`a Codex tool-host failure on ${stream} stops a running child: ${message.slice(0, 24)}`, async () => {
+    const signal = AbortSignal.timeout(1000);
+    const exited = Promise.withResolvers<number>();
+    const kills: string[] = [];
+    async function* stdout() {
+      yield '{"type":"thread.started","thread_id":"acme-thread"}\n';
+      if (stream === "stdout") {
+        yield `${JSON.stringify({ type: "error", message })}\n`;
+      }
+      yield '{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":6}}\n';
+      await exited.promise;
+    }
+    const driver = new CodexCliDriver({
+      spawn: (_command, args) =>
+        args.includes("mcp")
+          ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+          : {
+              stdout: stdout(),
+              stderr: stream === "stderr" ? [`${message}\n`] : [],
+              exited: exited.promise,
+              kill: (killSignal) => {
+                kills.push(killSignal ?? "");
+                exited.resolve(143);
+              },
+            },
+    });
+    const events = await Array.fromAsync(
+      driver.run({
+        provider: CODEX_PROVIDER,
+        context: { input: "Acme fixture" } as unknown as InvocationContext,
+        instruction: "Acme fixture",
+        abortSignal: signal,
+      }),
+    );
+    expect(signal.aborted).toBe(false);
+    expect(kills).toEqual(["SIGTERM"]);
+    expect(events.slice(-2)).toMatchObject([
+      {
+        type: "error",
+        code: "CODEX_TOOL_HOST_FAILURE",
+        message,
+        recoverable: false,
+      },
+      {
+        type: "completed",
+        exitCode: 1,
+        usage: { inputTokens: 20, outputTokens: 6 },
+      },
+    ]);
+  });
+}
+
+test("a silent Codex process hits its startup deadline", async () => {
+  const exited = Promise.withResolvers<number>();
+  const abortSignal = AbortSignal.timeout(1500);
+  const kills: string[] = [];
+  const driver = new CodexCliDriver({
+    startupTimeoutMs: 20,
+    spawn: (_command, args) =>
+      args.includes("mcp")
+        ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+        : {
+            stdout: (async function* () {
+              await exited.promise;
+              // A blank line is skipped; it only ends the quiet stream.
+              yield "\n";
+            })(),
+            exited: exited.promise,
+            kill: (signal) => {
+              kills.push(signal ?? "");
+              exited.resolve(143);
+            },
+          },
+  });
+  const events = await Array.fromAsync(
+    driver.run({
+      provider: CODEX_PROVIDER,
+      context: { input: "Acme fixture" } as unknown as InvocationContext,
+      instruction: "Acme fixture",
+      abortSignal,
+    }),
+  );
+  expect(abortSignal.aborted).toBe(false);
+  expect(kills).toEqual(["SIGTERM"]);
+  expect(events.slice(-2)).toMatchObject([
+    {
+      type: "error",
+      code: "CODEX_CLI_STARTUP_TIMEOUT",
+      message: expect.stringContaining("20 ms"),
+      recoverable: false,
+    },
+    { type: "completed", exitCode: 1 },
+  ]);
+});
+
+test("a Codex turn outlives the startup deadline after its first event", async () => {
+  const driver = new CodexCliDriver({
+    startupTimeoutMs: 20,
+    spawn: (_command, args) =>
+      args.includes("mcp")
+        ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+        : {
+            stdout: (async function* () {
+              yield '{"type":"thread.started","thread_id":"acme-thread"}\n';
+              await Bun.sleep(80);
+              yield '{"type":"item.completed","item":{"id":"msg","type":"agent_message","text":"Acme done"}}\n';
+              yield '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}\n';
+            })(),
+            exited: Promise.resolve(0),
+          },
+  });
+  const events = await Array.fromAsync(
+    driver.run({
+      provider: CODEX_PROVIDER,
+      context: { input: "Acme fixture" } as unknown as InvocationContext,
+      instruction: "Acme fixture",
+      abortSignal: AbortSignal.timeout(1500),
+    }),
+  );
+  expect(events.some((event) => event.type === "error")).toBe(false);
+  expect(events.at(-1)).toMatchObject({
+    type: "completed",
+    exitCode: 0,
+    usage: { inputTokens: 3, outputTokens: 2 },
+  });
+});
+
+test("a silent Codex process without stdout hits its startup deadline", async () => {
+  const exited = Promise.withResolvers<number>();
+  const kills: string[] = [];
+  const driver = new CodexCliDriver({
+    startupTimeoutMs: 20,
+    spawn: (_command, args) =>
+      args.includes("mcp")
+        ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+        : {
+            stdout: null,
+            exited: exited.promise,
+            kill: (signal) => {
+              kills.push(signal ?? "");
+              exited.resolve(143);
+            },
+          },
+  });
+  const events = await Array.fromAsync(
+    driver.run({
+      provider: CODEX_PROVIDER,
+      context: { input: "Acme fixture" } as unknown as InvocationContext,
+      instruction: "Acme fixture",
+      abortSignal: AbortSignal.timeout(1500),
+    }),
+  );
+  expect(kills).toEqual(["SIGTERM"]);
+  expect(events.slice(-2)).toMatchObject([
+    { type: "error", code: "CODEX_CLI_STARTUP_TIMEOUT", recoverable: false },
+    { type: "completed", exitCode: 1 },
+  ]);
+});
+
+test("startupTimeoutMs is validated", () => {
+  for (const startupTimeoutMs of [0, 1.5, 2_147_483_648, Number.NaN]) {
+    expect(() => new CodexCliDriver({ startupTimeoutMs })).toThrow(
+      "startupTimeoutMs",
+    );
+  }
+});
+
+function silentRun(
+  child: Record<string, unknown>,
+  config: { killGraceMs?: number } = {},
+) {
+  const driver = new CodexCliDriver({
+    startupTimeoutMs: 20,
+    ...config,
+    spawn: (_command, args) =>
+      (args.includes("mcp")
+        ? { stdout: ["[]\n"], exited: Promise.resolve(0) }
+        : child) as never,
+  });
+  return Array.fromAsync(
+    driver.run({
+      provider: CODEX_PROVIDER,
+      context: { input: "Acme fixture" } as unknown as InvocationContext,
+      instruction: "Acme fixture",
+      abortSignal: AbortSignal.timeout(4000),
+    }),
+  );
+}
+
+test("a startup deadline escalates to SIGKILL when SIGTERM is ignored", async () => {
+  const exited = Promise.withResolvers<number>();
+  const kills: string[] = [];
+  const events = await silentRun(
+    {
+      stdout: (async function* () {
+        await exited.promise;
+        yield "\n";
+      })(),
+      exited: exited.promise,
+      kill: (signal?: string) => {
+        kills.push(signal ?? "");
+        if (signal === "SIGKILL") {
+          exited.resolve(137);
+        }
+      },
+    },
+    { killGraceMs: 10 },
+  );
+  expect(kills).toEqual(["SIGTERM", "SIGKILL"]);
+  expect(events.at(-2)).toMatchObject({ code: "CODEX_CLI_STARTUP_TIMEOUT" });
+});
+
+test("a startup deadline ends the run when stdout never closes", async () => {
+  const started = Date.now();
+  const events = await silentRun(
+    {
+      stdout: (async function* () {
+        await new Promise(() => {});
+        yield "\n";
+      })(),
+      exited: new Promise(() => {}),
+    },
+    { killGraceMs: 0 },
+  );
+  expect(Date.now() - started).toBeLessThan(3000);
+  expect(events.slice(-2)).toMatchObject([
+    { type: "error", code: "CODEX_CLI_STARTUP_TIMEOUT" },
+    { type: "completed", exitCode: 1 },
+  ]);
+});
+
+test("unrecognized JSONL does not satisfy the startup deadline", async () => {
+  const exited = Promise.withResolvers<number>();
+  const events = await silentRun({
+    stdout: (async function* () {
+      yield '{"type":"acme.unknown"}\n';
+      await exited.promise;
+    })(),
+    exited: exited.promise,
+    kill: () => exited.resolve(143),
+  });
+  expect(events.at(-2)).toMatchObject({ code: "CODEX_CLI_STARTUP_TIMEOUT" });
+});

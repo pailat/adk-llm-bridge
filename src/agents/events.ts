@@ -73,6 +73,8 @@ export const EXTERNAL_AGENT_RUN_METADATA_KEY = "externalAgentRun";
 export interface ExternalAgentRunReport {
   /** `usage.totalCostUsd` of the run; see `scope`. */
   costUsd?: number;
+  /** Provider-reported USD amounts keyed by billed model; see `scope`. */
+  costByModelUsd?: Record<string, number>;
   /** `numTurns` of the run. */
   turns?: number;
   /** `usage.scope` of the run, when the driver reported it. */
@@ -118,7 +120,7 @@ export interface ExternalAgentModelInfo {
   smallFast?: string;
   /**
    * Every model this run billed, sorted. It is the keys of the run's
-   * `usage.byModel`; a run with one billed model has no `byModel`, so a
+   * `usage.byModel`; when the breakdown is absent, a
    * driver that sets `reportsResolvedModel: true` contributes the model of
    * its `completed` event instead, unless that model came from the start of
    * the run (`modelFromInit`). Absent when neither exists (Codex, a run whose runtime reported no model usage), never an empty guess.
@@ -271,7 +273,7 @@ export interface ExternalAgentUsage {
    */
   scope?: "run" | "session";
   /**
-   * Per-model breakdown when the runtime reports several models. The entries
+   * Per-model breakdown when the runtime reports it. The entries
    * cover what `scope` says for the whole usage.
    */
   byModel?: Record<string, ExternalAgentModelUsage>;

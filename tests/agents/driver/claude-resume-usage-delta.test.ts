@@ -43,7 +43,8 @@ function usageOf(
   scope: "run" | "session",
 ): ExternalAgentUsage {
   const { costUSD, ...tokens } = counters;
-  return { ...tokens, totalCostUsd: costUSD, scope };
+  const usage = { ...tokens, totalCostUsd: costUSD };
+  return { ...usage, byModel: { [MODEL]: usage }, scope };
 }
 
 interface NextRun {

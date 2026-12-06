@@ -340,6 +340,15 @@ describe("model, usage, turns and duration", () => {
         cacheCreationInputTokens: 19817,
         totalCostUsd: 0.00508644,
         scope: "run",
+        byModel: {
+          "claude-haiku-5-5": {
+            inputTokens: 1229,
+            outputTokens: 891,
+            cacheReadInputTokens: 55464,
+            cacheCreationInputTokens: 19817,
+            totalCostUsd: 0.00508644,
+          },
+        },
       },
       numTurns: 4,
       durationMs: 23975,

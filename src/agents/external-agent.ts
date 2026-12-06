@@ -1846,8 +1846,17 @@ function withRunReport(
   if (!hasRunReport(completed) && exitCode === undefined && !scope) {
     return metadata;
   }
+  const modelCosts = Object.entries(completed.usage?.byModel ?? {}).flatMap(
+    ([model, usage]) =>
+      usage.totalCostUsd === undefined
+        ? []
+        : [[model, usage.totalCostUsd] as const],
+  );
   const report: ExternalAgentRunReport = {
     ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(modelCosts.length > 0
+      ? { costByModelUsd: Object.fromEntries(modelCosts) }
+      : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(scope ? { scope } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
@@ -1888,6 +1897,9 @@ function isDelegatedText(event: Event, agentName: string): boolean {
 function hasRunReport(completed: ExternalAgentCompletedEvent): boolean {
   return (
     completed.usage?.totalCostUsd !== undefined ||
+    Object.values(completed.usage?.byModel ?? {}).some(
+      (usage) => usage.totalCostUsd !== undefined,
+    ) ||
     completed.numTurns !== undefined ||
     Boolean(completed.sessionId)
   );
@@ -1971,15 +1983,12 @@ function modelInfoFor(
  * Adds `used`, `unexpected` and the warning to a model info.
  *
  * @remarks
- * `used` is the keys of the run's `usage.byModel`. A run with one billed
- * model has no `byModel`, so a driver that sets `reportsResolvedModel: true`
- * contributes `completed.model` instead (the Claude drivers set it from a
- * single-entry `modelUsage`), unless the run was routed (plan mode) or the
- * model was filled from the start of the run (`modelFromInit`), which is
- * not billing data. With
- * neither, `used` is absent and the run's
- * models are unknown. `unexpected` compares by exact string equality with
- * `requested`, `resolved` and `smallFast`.
+ * `used` is the keys of the run's `usage.byModel`. When the breakdown is
+ * absent, a driver that sets `reportsResolvedModel: true` contributes
+ * `completed.model` if it was reported for billing. Routed runs (plan mode)
+ * and models inferred from the run's start (`modelFromInit`) cannot supply
+ * this fallback. `unexpected` compares exact ids with `requested`, `resolved`
+ * and `smallFast`.
  */
 function addUsedModels(
   info: ExternalAgentModelInfo,

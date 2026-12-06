@@ -98,11 +98,13 @@ export async function* readLines(
  * @param input - The stream.
  * @param target - Receives the lines, oldest first.
  * @param maxLines - How many lines to keep.
+ * @param onLine - Called as each non-blank line arrives.
  */
 export async function collectTail(
   input: LineSource | null | undefined,
   target: string[],
   maxLines: number = STDERR_TAIL_LINES,
+  onLine?: (line: string) => void,
 ): Promise<void> {
   for await (const line of readLines(input, {
     maxLineChars: STDERR_LINE_CHARS,
@@ -110,6 +112,7 @@ export async function collectTail(
     if (line.trim().length === 0) {
       continue;
     }
+    onLine?.(line);
     target.push(line);
     if (target.length > maxLines) {
       target.shift();

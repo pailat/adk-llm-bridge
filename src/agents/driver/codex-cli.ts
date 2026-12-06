@@ -3,6 +3,7 @@ import { parseJson } from "../../utils/json.js";
 import { warn } from "../../utils/log.js";
 import {
   EXTERNAL_AGENT_ERROR,
+  type ExternalAgentErrorEvent,
   type ExternalAgentEvent,
   type ExternalAgentUsage,
 } from "../events.js";
@@ -69,6 +70,7 @@ import {
 } from "./shared.js";
 import {
   BatchCommandRefusedError,
+  DEFAULT_KILL_GRACE_MS,
   spawnSubprocess,
   superviseSubprocess,
 } from "./spawn.js";
@@ -455,6 +457,12 @@ export interface CodexCliDriverConfig {
    */
   killGraceMs?: number;
   /**
+   * Maximum milliseconds between spawning `codex exec` and receiving its
+   * first recognized JSONL event. The caller's deadline governs the turn.
+   * @defaultValue 30000
+   */
+  startupTimeoutMs?: number;
+  /**
    * Opt-in: without `allowNetwork: true`, run even where the driver cannot
    * enforce it. Without it such a run is refused with
    * `EXTERNAL_AGENT_NETWORK_UNENFORCEABLE`. It covers two cases:
@@ -539,6 +547,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
   readonly #builtInSpawn: boolean;
   readonly #env: Record<string, string | undefined>;
   readonly #killGraceMs: number | undefined;
+  readonly #startupTimeoutMs: number;
   readonly #skipGitRepoCheck: boolean;
   readonly #allowUnenforcedNetwork: boolean;
   readonly #allowUnenforcedPaths: boolean;
@@ -551,7 +560,8 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
    * @param config - Driver options; all optional.
    * @throws InputValidationError (from `@google/adk`) when `command` is empty,
    * `killGraceMs` is not a finite number of at least 0, or `args` is not an
-   * array of strings, or `maxToolEvents` is not a non-negative safe integer.
+   * array of strings, `maxToolEvents` is not a non-negative safe integer,
+   * or `startupTimeoutMs` is outside the timer's supported range.
    * @throws InputValidationError (from `@google/adk`) when a boolean option
    * (see the config's `?: boolean` fields) is set to a non-boolean value such
    * as the string `"false"`.
@@ -571,6 +581,16 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     ) {
       throw new InputValidationError(
         "CodexCliDriver: maxToolEvents must be a non-negative safe integer",
+      );
+    }
+    const startupTimeoutMs = config.startupTimeoutMs ?? 30_000;
+    if (
+      !Number.isInteger(startupTimeoutMs) ||
+      startupTimeoutMs < 1 ||
+      startupTimeoutMs > 2_147_483_647
+    ) {
+      throw new InputValidationError(
+        "CodexCliDriver: startupTimeoutMs must be an integer between 1 and 2147483647",
       );
     }
     assertKnownDriverOptions("CodexCliDriver", config, CODEX_CLI_OPTION_KEYS);
@@ -607,6 +627,7 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
     this.#builtInSpawn = config.spawn === undefined;
     this.#env = config.env ?? process.env;
     this.#killGraceMs = config.killGraceMs;
+    this.#startupTimeoutMs = startupTimeoutMs;
     this.#skipGitRepoCheck = config.skipGitRepoCheck ?? false;
     this.#allowUnenforcedNetwork = config.allowUnenforcedNetwork ?? false;
     this.#allowUnenforcedPaths = config.allowUnenforcedPaths ?? false;
@@ -821,7 +842,13 @@ export class CodexCliDriver extends SubprocessJsonlDriver {
           killGraceMs: this.#killGraceMs,
         });
         return {
-          events: readCodexCliEvents(child, supervisor, options?.signal),
+          events: readCodexCliEvents(
+            child,
+            supervisor,
+            options?.signal,
+            this.#startupTimeoutMs,
+            this.#killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+          ),
         };
       },
     };
@@ -1079,74 +1106,146 @@ function cliTurnInput(input: CodexSdkInput): {
  * exit each stderr line becomes a non-recoverable `error`; after exit 0 they
  * are only logged. A non-zero exit that reported no error yields a
  * `CODEX_CLI_EXIT` error. The process is killed when the consumer stops
- * reading.
+ * reading, startup is silent, or Codex reports its code-mode host failed.
  */
 async function* readCodexCliEvents(
   child: CodexCliSubprocess,
   supervisor: { markExited(): void; release(): void },
   signal: AbortSignal | undefined,
+  startupTimeoutMs: number,
+  killGraceMs: number,
 ): AsyncGenerator<Record<string, unknown>> {
   const bridge = (event: ExternalAgentEvent) => codexBridgeEnvelope(event);
+  let failure: ExternalAgentErrorEvent | undefined;
+  // After a failure, stdout gets the kill grace plus a second to flush
+  // buffered usage; a stream still open then is abandoned.
+  const abandoned = Promise.withResolvers<typeof STDOUT_ABANDONED>();
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const stopWith = (code: string, message: string) => {
+    if (failure) {
+      return;
+    }
+    failure = {
+      type: "error",
+      code,
+      message,
+      recoverable: false,
+      timestamp: Date.now(),
+    };
+    drainTimer = setTimeout(
+      () => abandoned.resolve(STDOUT_ABANDONED),
+      killGraceMs + 1000,
+    );
+    supervisor.release();
+  };
+  const startupTimer = setTimeout(() => {
+    stopWith(
+      "CODEX_CLI_STARTUP_TIMEOUT",
+      `Codex CLI emitted no recognized event within ${startupTimeoutMs} ms of launch. Check that Codex and its code-mode host can start.`,
+    );
+  }, startupTimeoutMs);
   try {
     // Drain stderr while stdout is read so a chatty stderr cannot fill its
     // pipe and stall the process; its lines are reported after stdout.
     const stderrLines: string[] = [];
     let errored = false;
     let usage: ExternalAgentUsage | undefined;
-    const stderrPromise = child.stderr
-      ? collectTail(child.stderr, stderrLines)
-      : Promise.resolve();
+    const stderrPromise = collectTail(
+      child.stderr,
+      stderrLines,
+      undefined,
+      (line) => {
+        if (isCodeModeHostOpeningFailure(line)) {
+          stopWith("CODEX_TOOL_HOST_FAILURE", line);
+        }
+      },
+    );
+    // If stdout ends the run early, stderr can still be draining.
+    stderrPromise.catch(() => {});
 
     if (child.stdout) {
-      for await (const line of readLines(child.stdout)) {
-        if (signal?.aborted) {
-          return;
-        }
-        if (line.trim().length === 0) {
-          continue;
-        }
-        const parsed = parseJson(line);
-        if (!parsed.ok) {
-          warnNonJsonLine(line);
-          continue;
-        }
-        const event = normalizeCodexJsonlEvent(parsed.value);
-        if (!event) {
-          continue;
-        }
-        if (event.type === "completed") {
-          // Keep its usage for the final `completed`.
-          if (event.usage) {
-            usage = event.usage;
+      const lines = readLines(child.stdout)[Symbol.asyncIterator]();
+      try {
+        for (;;) {
+          const next = await Promise.race([lines.next(), abandoned.promise]);
+          if (next === STDOUT_ABANDONED || next.done) {
+            break;
           }
-          continue;
+          const line = next.value;
+          if (signal?.aborted) {
+            return;
+          }
+          if (line.trim().length === 0) {
+            continue;
+          }
+          const parsed = parseJson(line);
+          if (!parsed.ok) {
+            warnNonJsonLine(line);
+            continue;
+          }
+          const event = normalizeCodexJsonlEvent(parsed.value);
+          if (!event) {
+            continue;
+          }
+          clearTimeout(startupTimer);
+          if (event.type === "completed") {
+            // Keep its usage for the final `completed`.
+            if (event.usage) {
+              usage = event.usage;
+            }
+            continue;
+          }
+          // A killed child may still have usage buffered on stdout.
+          if (failure) {
+            continue;
+          }
+          if (event.type === "error") {
+            if (isCodeModeHostOpeningFailure(event.message)) {
+              stopWith("CODEX_TOOL_HOST_FAILURE", event.message);
+              continue;
+            }
+            errored = true;
+          }
+          yield parsed.value as Record<string, unknown>;
         }
-        if (event.type === "error") {
-          errored = true;
-        }
-        yield parsed.value as Record<string, unknown>;
+      } finally {
+        // Do not wait: a stream held open by a stray process never settles.
+        lines.return?.(undefined).catch(() => {});
       }
     }
-    await stderrPromise;
+    if (!failure) {
+      await stderrPromise;
+    }
     if (signal?.aborted) {
       return;
     }
-
-    let exitCode: number;
-    try {
-      exitCode = await child.exited;
-    } catch (error) {
-      // Node reports a missing binary through `exited`.
-      supervisor.markExited();
-      if (!isCommandNotFound(error)) {
-        throw new CodexTransportFault(error);
+    let exitCode = 1;
+    if (!failure) {
+      try {
+        exitCode = await child.exited;
+        supervisor.markExited();
+      } catch (error) {
+        // Node reports a missing binary through `exited`.
+        supervisor.markExited();
+        if (!isCommandNotFound(error)) {
+          throw new CodexTransportFault(error);
+        }
+        yield bridge(policyErrorEvent(codexCliMissing()));
+        yield bridge({ type: "completed", exitCode: 1, timestamp: Date.now() });
+        return;
       }
-      yield bridge(policyErrorEvent(codexCliMissing()));
-      yield bridge({ type: "completed", exitCode: 1, timestamp: Date.now() });
+    }
+    if (signal?.aborted) {
       return;
     }
-    supervisor.markExited();
-    if (signal?.aborted) {
+    if (failure) {
+      yield bridge(failure);
+      yield bridge({
+        type: "completed",
+        exitCode: 1,
+        ...(usage ? { usage } : {}),
+        timestamp: Date.now(),
+      });
       return;
     }
     // Codex prints warnings and progress on stderr even when the turn
@@ -1188,8 +1287,20 @@ async function* readCodexCliEvents(
     }
     throw new CodexTransportFault(error);
   } finally {
+    clearTimeout(startupTimer);
+    clearTimeout(drainTimer);
     supervisor.release();
   }
+}
+
+const STDOUT_ABANDONED = Symbol("stdout abandoned");
+
+// Match Codex's own gRPC startup diagnostic on its diagnostic channels.
+// Tool output and assistant text can contain the same words.
+function isCodeModeHostOpeningFailure(message: string): boolean {
+  return /\b(?:grpc code-mode (?:host timed out waiting for session opening response\b|session opening failed:)|failed to spawn code-mode host [^\n\r]+: host executable was not found\b)/i.test(
+    message,
+  );
 }
 
 function isIgnorableCodexStderr(line: string): boolean {
