@@ -106,7 +106,7 @@ Tests mirror `src/` under `tests/` and use `bun:test`. Before you write a test h
 
 ## Examples
 
-The projects under `examples/` are standalone. Each depends on the published `adk-llm-bridge`, and the root `package.json` has no workspaces, so a repository install does not link the library into an example. `examples/README.md` lists them, for example `examples/basic-agent-openai`, `examples/basic-agent-anthropic`, `examples/express-server`, `examples/keyless` and `examples/native-features`. No example has a committed lockfile, so do not use `bun install --frozen-lockfile` in one.
+The projects under `examples/` are standalone. Each depends on the published `adk-llm-bridge`, and the root `package.json` has no workspaces, so a repository install does not link the library into an example. `examples/README.md` lists them, for example `examples/basic-agent-openai`, `examples/basic-agent-anthropic`, `examples/express-server`, `examples/keyless` and `examples/native-features`. No example has a committed lockfile, so do not use `bun install --frozen-lockfile` in one. Inside an example, run a plain `mise exec -- bun install` instead.
 
 Run an example's own commands from its own directory. Bun loads `.env` from the working directory, so a command run from the repository root does not see the example's `.env`.
 
@@ -114,10 +114,11 @@ Run an example's own commands from its own directory. Bun loads `.env` from the 
 cd examples/basic-agent-openai
 cp .env.example .env
 # Edit .env with your OPENAI_API_KEY
-mise exec -- bunx @google/adk-devtools web
+mise exec -- bun install
+mise exec -- bun run web
 ```
 
-To test an example against the library in this checkout, use the scripts. Each one builds and packs the library (`check-examples.sh --no-build` reuses the current `dist/`), works on a temporary copy of the example and installs the packed build there. They never change the example files.
+To test an example against the library in this checkout, use the scripts. Each one builds and packs the library (`check-examples.sh --no-build` reuses the current `dist/`, so run `bun run build` first in a fresh clone), works on a temporary copy of the example and installs the packed build there. They never change the example files.
 
 ```bash
 mise exec -- bun run check:examples
