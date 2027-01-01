@@ -117,7 +117,7 @@ cp .env.example .env
 mise exec -- bunx @google/adk-devtools web
 ```
 
-To test an example against the library in this checkout, use the scripts. Each one builds and packs the library, works on a temporary copy of the example and installs the packed build there. They never change the example files.
+To test an example against the library in this checkout, use the scripts. Each one builds and packs the library (`check-examples.sh --no-build` reuses the current `dist/`), works on a temporary copy of the example and installs the packed build there. They never change the example files.
 
 ```bash
 mise exec -- bun run check:examples
@@ -125,7 +125,7 @@ mise exec -- scripts/check-examples.sh --no-build keyless native-features
 mise exec -- ./scripts/test-example.sh basic-agent-anthropic
 ```
 
-`bun run check:examples` installs the packed build in a copy of each example, type checks it and bundles its entry files. `scripts/test-example.sh` does the same for one example, then starts the example's `web` script from the copy. Do not link the library with `file:../..`. It creates two copies of `@google/adk`, and type checking fails. `DEVELOPMENT.md` explains this under "Running Examples Locally".
+`bun run check:examples` installs the packed build in a copy of each example, type checks it and bundles its entry files. `scripts/test-example.sh` takes one example name (default `basic-agent-anthropic`). It installs the packed build in a copy, shows that there is one `@google/adk`, then starts the example's `web` script from the copy. It does not type check or bundle. Do not link the library with `file:../..`. It creates two copies of `@google/adk`, and type checking fails. `DEVELOPMENT.md` explains this under "Running Examples Locally".
 
 ## Security
 
@@ -151,7 +151,7 @@ When CodeQL raises an alert:
 - Install with `mise exec -- bun install --frozen-lockfile`. Do not use another package manager or hand-edit the lockfile. Only a task that changes dependencies may update `bun.lock`, and it commits the result.
 - `mise.toml` pins Bun and Node.js. Change a pin only when the task asks for it, and update `DEVELOPMENT.md` (it names the versions) in the same change.
 - `package.json` holds two runtime dependencies, `@anthropic-ai/sdk` and `openai`. Add a new one only when the task needs it.
-- `@google/adk`, `@google/genai` and the agent SDKs are peer dependencies with ranges. The peer ranges in `package.json` move by hand, not through Dependabot.
+- `@google/adk`, `@google/genai` and the agent SDKs are peer dependencies. The peer ranges in `package.json` move by hand, not through Dependabot.
 - `@google/genai` stays on 2.x until an ADK release moves to 3.x. Dependabot ignores its major updates (`.github/dependabot.yml`).
 - Dependabot opens weekly npm and GitHub Actions pull requests. `agent-sdks` groups `@anthropic-ai/claude-agent-sdk`, `@openai/codex-sdk`, `@google/adk`, `@google/genai` and `@opentelemetry/api` into one pull request. The version-bump review tests in `tests/agents/driver` may fail on it. `DEVELOPMENT.md` explains each one under "Upgrading the agent SDKs".
 - Raising a peer floor is a breaking change. `tests/tooling/peer-floors.test.ts` guards it on 0.7.x.
@@ -187,7 +187,7 @@ The maintainer follows the Release Checklist in `DEVELOPMENT.md`.
    `^X.Y.Z`. If an example needs an SDK version outside the previous release's
    peer range, update its SDK pin and the README line naming it in this same
    release commit. Until then, copied examples need the published bridge.
-3. Run `scripts/changelog.ts` with `preview`, then with `release X.Y.Z`.
+3. Run `bun scripts/changelog.ts preview`, then `bun scripts/changelog.ts release X.Y.Z`.
    The script merges Unreleased entries and fragments from `changes/unreleased/`
    by section, reading fragments in filename order. It moves the notes into a
    dated section in `CHANGELOG.md`, adds the version link and deletes the
@@ -196,7 +196,7 @@ The maintainer follows the Release Checklist in `DEVELOPMENT.md`.
    Unreleased entries and fragments for the final release. Review and edit
    the result as needed.
 4. Run `bun run ci` and keep the resulting `dist/` directory.
-5. On Linux, use `scripts/flake-audit.ts` to run the suite 20 times in a row.
+5. On Linux, run `bun scripts/flake-audit.ts` to run the suite 20 times in a row.
    All 20 runs must pass. A run that exceeds the default 15-minute timeout
    counts as a failure. List any quarantined tests in the release notes.
 6. Run `bun run check:examples` against the packed build.
