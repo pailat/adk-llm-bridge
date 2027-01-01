@@ -170,16 +170,20 @@ describe.skipIf(!canRun)("node-test shim: process launch", () => {
 
   test("both paths refuse a command that is not a non-empty list of strings, before starting anything", () => {
     const out = inShim(`
+      // A program that would leave the marker if it ever started.
+      const write = "require('node:fs').writeFileSync(process.argv[1], 'started')";
       const bad = [
-        ["string", \`\${node} \${echo}\`],
+        ["string", \`\${node} -e \${write}\`],
         ["empty list", []],
         ["empty program", [""]],
         ["number program", [1]],
-        ["non-string argument", [node, echo, 1]],
-        ["null argument", [node, echo, null]],
+        ["non-string argument", [node, "-e", write, marker, 1]],
+        ["null argument", [node, "-e", write, marker, null]],
+        ["non-string argument first", [node, 7, "-e", write, marker]],
         ["undefined", undefined],
-        ["object", { 0: node, length: 1 }],
+        ["object", { 0: node, 1: "-e", 2: write, 3: marker, length: 4 }],
       ];
+      const values = [node, write, marker, echo];
       const results = [];
       for (const [label, command] of bad) {
         for (const kind of ["spawn", "spawnSync"]) {
@@ -187,47 +191,66 @@ describe.skipIf(!canRun)("node-test shim: process launch", () => {
             const r = Bun[kind](command);
             results.push({ label, kind, threw: false, pid: r?.pid ?? null });
           } catch (error) {
+            const message = String(error?.message);
             results.push({
               label,
               kind,
               threw: true,
               name: error?.name,
+              // The shim's own refusal, not an error Node throws later.
+              api: message.startsWith(\`Bun.\${kind}: \`),
               // The refusal names position and type, never a value.
-              leaks: String(error?.message).includes(echo),
+              leaks: values.some((value) => message.includes(value)),
             });
           }
         }
       }
-      report(results);
+      // Give a process that did start time to leave its marker.
+      await Bun.sleep(500);
+      report({ results, started: (await import("node:fs")).existsSync(marker) });
     `) as {
-      label: string;
-      kind: string;
-      threw: boolean;
-      name?: string;
-      leaks?: boolean;
-    }[];
-    for (const result of out) {
+      results: {
+        label: string;
+        kind: string;
+        threw: boolean;
+        name?: string;
+        api?: boolean;
+        leaks?: boolean;
+      }[];
+      started: boolean;
+    };
+    expect(out.results.length).toBe(18);
+    for (const result of out.results) {
       expect({
         ...result,
         name: result.name ?? null,
+        api: result.api ?? null,
         leaks: result.leaks ?? null,
       }).toEqual({
         label: result.label,
         kind: result.kind,
         threw: true,
         name: "TypeError",
+        api: true,
         leaks: false,
       });
     }
+    expect(out.started).toBe(false);
   }, 60_000);
 
   test("exit codes, signals, output and time limits stay as Bun reports them", () => {
     const out = inShim(`
       const exit3 = Bun.spawnSync([node, "-e", "process.stdout.write('o'); process.stderr.write('e'); process.exit(3)"]);
       const slow = Bun.spawnSync([node, "-e", "setTimeout(() => {}, 20000)"], { timeout: 200 });
+      const slowKill = Bun.spawnSync([node, "-e", "setTimeout(() => {}, 20000)"], { timeout: 200, killSignal: "SIGKILL" });
       const child = Bun.spawn([node, "-e", "setTimeout(() => {}, 20000)"]);
+      const pidIsNumber = Number.isInteger(child.pid) && child.pid > 0;
+      const stderrDefault = child.stderr === undefined;
       child.kill("SIGTERM");
       const killed = await child.exited;
+      const missing = Bun.spawn([odd + "/no such program"]);
+      const missingExit = await missing.exited;
+      const missingSync = Bun.spawnSync([odd + "/no such program"]);
       const piped = Bun.spawn([node, "-e", "process.stdin.pipe(process.stdout)"], { stdin: "pipe" });
       piped.stdin.write("in");
       piped.stdin.end();
@@ -235,15 +258,25 @@ describe.skipIf(!canRun)("node-test shim: process launch", () => {
       await piped.exited;
       report({
         exit3: { code: exit3.exitCode, success: exit3.success, out: exit3.stdout.toString(), err: exit3.stderr.toString() },
-        slow: { timedOut: slow.exitedDueToTimeout, success: slow.success },
+        slow: { timedOut: slow.exitedDueToTimeout, success: slow.success, signal: slow.signalCode },
+        slowKill: { timedOut: slowKill.exitedDueToTimeout, signal: slowKill.signalCode },
+        pidIsNumber,
+        stderrDefault,
         killed,
+        missingExit,
+        missingSync: { code: missingSync.exitCode, success: missingSync.success },
         echoed,
       });
     `);
     expect(out).toEqual({
       exit3: { code: 3, success: false, out: "o", err: "e" },
-      slow: { timedOut: true, success: false },
+      slow: { timedOut: true, success: false, signal: "SIGTERM" },
+      slowKill: { timedOut: true, signal: "SIGKILL" },
+      pidIsNumber: true,
+      stderrDefault: true,
       killed: 143,
+      missingExit: 1,
+      missingSync: { code: null, success: false },
       echoed: "in",
     });
   }, 60_000);
@@ -267,6 +300,28 @@ describe("node-test shim: source", () => {
     for (const call of calls) {
       expect(call[2]).toMatch(/\bshell\s*:\s*false\b/u);
     }
+  });
+
+  test("both spawn paths go through one launch helper that checks the command", () => {
+    const body = (name: string) => {
+      const start = source.indexOf(`function ${name}(`);
+      expect(start).toBeGreaterThan(-1);
+      const next = source.indexOf("\nfunction ", start + 1);
+      return source.slice(start, next === -1 ? undefined : next);
+    };
+    const helpers = (text: string) =>
+      new Set(
+        [...text.matchAll(/\b(\w+)\(\s*command\b/gu)]
+          .map((call) => call[1] as string)
+          .filter((name) => !["spawn", "spawnSync"].includes(name)),
+      );
+    const shared = [...helpers(body("bunSpawn"))].filter((name) =>
+      helpers(body("bunSpawnSync")).has(name),
+    );
+    expect(shared.length).toBe(1);
+    expect(source).toMatch(new RegExp(`function ${shared[0]}\\(`, "u"));
+    expect(body("bunSpawn")).not.toMatch(/command\[0\]|command\.slice/u);
+    expect(body("bunSpawnSync")).not.toMatch(/command\[0\]|command\.slice/u);
   });
 
   test("the runner starts each Node process with its shell off", () => {
