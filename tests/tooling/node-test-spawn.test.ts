@@ -182,6 +182,9 @@ describe.skipIf(!canRun)("node-test shim: process launch", () => {
         ["non-string argument first", [node, 7, "-e", write, marker]],
         ["undefined", undefined],
         ["object", { 0: node, 1: "-e", 2: write, 3: marker, length: 4 }],
+        // A hole reads as undefined: it must be refused, not started as "undefined".
+        ["hole in the arguments", [node, "-e", write, marker, , "x"]],
+        ["hole as the program", [, "-e", write, marker]],
       ];
       const values = [node, write, marker, echo];
       const results = [];
@@ -219,7 +222,7 @@ describe.skipIf(!canRun)("node-test shim: process launch", () => {
       }[];
       started: boolean;
     };
-    expect(out.results.length).toBe(18);
+    expect(out.results.length).toBe(22);
     for (const result of out.results) {
       expect({
         ...result,
